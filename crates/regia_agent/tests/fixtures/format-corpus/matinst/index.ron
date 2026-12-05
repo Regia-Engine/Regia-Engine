@@ -1,0 +1,23 @@
+(
+    format: "matinst",
+    entries: [
+        (
+            version: 1,
+            file: "v1.matinst.ron",
+            origin: "git 3c7313fdc643d25af996793adb437b31baa8675b:docs/formats/matinst.example.ron",
+            exercises: "baseline: parent plus parameter overrides (v2 adds switch overrides)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "registry fixture (version 1) loaded and re-encoded by the loader at version 2",
+            exercises: "v2 still loads; the loader migrates it to v3 (stored fields unchanged)",
+        ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "handwritten from the v2 shape with format_version 3; stored fields unchanged (ADR-10463)",
+            exercises: "v3, the current version: parent may name another .matinst.ron; the 2 to 3 step only moves the version",
+        ),
+    ],
+)

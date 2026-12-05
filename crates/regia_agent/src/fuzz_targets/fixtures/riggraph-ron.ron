@@ -1,0 +1,241 @@
+(
+    format_version: 1,
+    mirror: Some((
+        axis: X,
+        pairs: [
+            ("_l", "_r"),
+        ],
+    )),
+    chains: [
+        (
+            name: "ArmL",
+            root: "upperarm_l",
+            tip: "hand_l",
+            solver: TwoBone,
+            iterations: None,
+            tolerance: None,
+            limits: None,
+        ),
+        (
+            name: "ArmR",
+            root: "upperarm_r",
+            tip: "hand_r",
+            solver: TwoBone,
+            iterations: None,
+            tolerance: None,
+            limits: None,
+        ),
+        (
+            name: "Spine",
+            root: "pelvis",
+            tip: "head",
+            solver: Fabrik,
+            iterations: Some(24),
+            tolerance: Some(0.0005),
+            limits: Some(Uniform(Cone(
+                max_swing: 0.5,
+                min_twist: -0.25,
+                max_twist: 0.25,
+            ))),
+        ),
+        (
+            name: "Neck",
+            root: "spine_01",
+            tip: "head",
+            solver: Ccd,
+            iterations: Some(8),
+            tolerance: None,
+            limits: Some(PerJoint([
+                (
+                    joint: "spine_01",
+                    limit: Hinge(
+                        axis: (1.0, 0.0, 0.0),
+                        min: -0.5,
+                        max: 0.5,
+                    ),
+                ),
+            ])),
+        ),
+    ],
+    controls: [
+        (
+            name: "hand_l",
+            shape: Box,
+            size: 0.06,
+            color: None,
+            space: Joint(
+                joint: "hand_l",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "ArmL",
+            ),
+            mode: Ik,
+            mirror_of: Some("hand_r"),
+        ),
+        (
+            name: "hand_r",
+            shape: Box,
+            size: 0.06,
+            color: None,
+            space: Joint(
+                joint: "hand_r",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "ArmR",
+            ),
+            mode: Ik,
+            mirror_of: Some("hand_l"),
+        ),
+        (
+            name: "arm_pole_l",
+            shape: Sphere,
+            size: 0.04,
+            color: Some((1.0, 0.5, 0.0)),
+            space: Joint(
+                joint: "upperarm_l",
+                offset: (
+                    translation: (0.0, 0.2, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkPole(
+                chain: "ArmL",
+            ),
+            mode: Ik,
+            mirror_of: None,
+        ),
+        (
+            name: "spine_fk",
+            shape: Circle,
+            size: 0.08,
+            color: None,
+            space: Joint(
+                joint: "spine_01",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: Fk(
+                joint: "spine_01",
+                translate: false,
+            ),
+            mode: Fk,
+            mirror_of: None,
+        ),
+        (
+            name: "root_ctrl",
+            shape: Arrow,
+            size: 0.3,
+            color: None,
+            space: World((
+                translation: (0.0, 0.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            binding: Fk(
+                joint: "pelvis",
+                translate: true,
+            ),
+            mode: Fk,
+            mirror_of: None,
+        ),
+        (
+            name: "head_null",
+            shape: Null,
+            size: 0.1,
+            color: None,
+            space: Joint(
+                joint: "head",
+                offset: (
+                    translation: (0.0, 0.1, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "Spine",
+            ),
+            mode: Fk,
+            mirror_of: None,
+        ),
+    ],
+    constraints: [
+        (
+            name: "spine_aims_hand",
+            on: "spine_fk",
+            kind: Aim(
+                target: "hand_l",
+                axis: (0.0, 0.0, -1.0),
+                up: Some((0.0, 1.0, 0.0)),
+            ),
+            weight: 1.0,
+            enabled: true,
+            maintain_offset: true,
+        ),
+        (
+            name: "root_follows",
+            on: "root_ctrl",
+            kind: Point(
+                target: "spine_fk",
+            ),
+            weight: 0.5,
+            enabled: false,
+            maintain_offset: false,
+        ),
+        (
+            name: "head_orient",
+            on: "head_null",
+            kind: Orient(
+                target: "spine_fk",
+            ),
+            weight: 0.0,
+            enabled: true,
+            maintain_offset: true,
+        ),
+        (
+            name: "pole_parent",
+            on: "arm_pole_l",
+            kind: Parent(
+                target: "root_ctrl",
+            ),
+            weight: 0.25,
+            enabled: true,
+            maintain_offset: false,
+        ),
+    ],
+    poses: [
+        (
+            name: "aim_idle",
+            source: Bind,
+            joints: [
+                (
+                    joint: "spine_01",
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    translation: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ],
+        ),
+        (
+            name: "walk_mid",
+            source: Clip(
+                clip: "Walk",
+                time: 0.5,
+            ),
+            joints: [],
+        ),
+    ],
+)

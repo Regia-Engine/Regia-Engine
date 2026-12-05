@@ -1,0 +1,17 @@
+(
+    format: "baked-gi",
+    entries: [
+        (
+            version: 5,
+            file: "v5.fgiv",
+            origin: "written by the v0.7.0 tag (425b388676) from the corpus volume of crates/regia_asset/tests/fgiv_format_corpus.rs (corpus_volume(false))",
+            exercises: "the last version before the extra suns (ADR-10494): reads with a zero ExtraSuns record per probe and no extra suns, migrates to v6, and to_bytes_v5 reproduces it",
+        ),
+        (
+            version: 6,
+            file: "v6.fgiv",
+            origin: "the corpus volume of crates/regia_asset/tests/fgiv_format_corpus.rs with one extra sun, written at version 6 (ADR-10494)",
+            exercises: "the current version: one extra sun in BakeLights and extra-sun light in every probe; what the loader writes today must stay readable",
+        ),
+    ],
+)

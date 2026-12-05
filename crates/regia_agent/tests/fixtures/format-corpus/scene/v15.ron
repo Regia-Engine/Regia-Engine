@@ -1,0 +1,16 @@
+SceneFile(
+    format_version: 15,
+    entities: [],
+    resources: {
+        "regia_scene::level::LevelSettings": (
+            terrain: Some((
+                layers: "maps/arena/terrain.layers.ron",
+                map: "maps/arena",
+                world_width_m: Some(128.0),
+                grid_origin_m: Some((12.0, 12.0)),
+                world_depth_m: Some(64.0),
+            )),
+            look: (band_bounds_final_exposure: Some(true)),
+        ),
+    },
+)

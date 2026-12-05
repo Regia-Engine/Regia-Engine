@@ -1,0 +1,22 @@
+(
+    version: 2,
+    layout: (
+        map_id: "demo",
+        version: 2,
+        sample_step_m: 2.0,
+        passages: [
+            (
+                id: "core",
+                kind: tube,
+                width_m: 9.0,
+                ceiling_m: 10.0,
+                points: [
+                    (-40.0, -20.0, 0.0),
+                    (40.0, -20.0, 0.0),
+                ],
+            ),
+        ],
+        openings: [],
+        junctions: [],
+    ),
+)

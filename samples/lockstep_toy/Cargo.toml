@@ -1,0 +1,20 @@
+[package]
+name = "lockstep_toy"
+description = "A two-system lockstep sim in the ECS (ADR-8527): deterministic ids, the per-system desync hash, world snapshots and the schedule check, headless and driven by the agent protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Default features: the agent protocol the e2e test drives (`regia/agent`) comes with them.
+regia = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+regia_test_utils = { workspace = true }
+serde_json = { workspace = true }

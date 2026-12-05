@@ -1,0 +1,24 @@
+(
+    layers: [
+        "world",
+        "player",
+        "enemy",
+        "debris",
+        "trigger",
+    ],
+    collides: [
+        ("world", "world"),
+        ("world", "player"),
+        ("world", "enemy"),
+        ("world", "debris"),
+        ("player", "enemy"),
+        ("enemy", "enemy"),
+        ("trigger", "player"),
+    ],
+    queries: [
+        ("player", "world"),
+        ("player", "trigger"),
+        ("enemy", "world"),
+        ("enemy", "player"),
+    ],
+)

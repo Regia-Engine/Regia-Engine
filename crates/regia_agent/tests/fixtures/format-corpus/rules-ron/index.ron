@@ -1,0 +1,35 @@
+(
+    format: "rules-ron",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "hand-written v1 fixture; v1 is the first version of this format",
+            exercises: "the v1 -> v2 step (spec 124 § 18, ADR-10374): the same shape (a v1 file has no `pause` field), so the loader reads it as v2 and upgrade-project rewrites only the version number",
+        ),
+        (
+            version: 1,
+            file: "v1-sections.ron",
+            origin: "written by hand for the genre sections (ADR-8748), in the v0.7 window before the v1 freeze",
+            exercises: "every genre section: co-op waves (both `at` kinds, difficulty rows, `shared_lives: Some(None)`), a branching race course, a two-phase shrinking zone, elimination with an alliance, all five victory condition kinds and the surrender vote; also the v1 -> v2 step",
+        ),
+        (
+            version: 1,
+            file: "v1-binds.ron",
+            origin: "written by hand for option binds (ADR-8881), in the v0.7 window before the v1 freeze",
+            exercises: "options with `bind`: int, bool and float options bound to session fields, an optional field turned off by 0, and an unbound enum option beside them; also the v1 -> v2 step",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "integ-v08e (ADR-10756): `v1.ron` after the number-only v1 -> v2 step, so the v2 fold below has its base",
+            exercises: "a v2 file without `pause` (the shape every upgraded v1 file has); the loader and the future-version check at v2",
+        ),
+        (
+            version: 2,
+            file: "v2-pause.ron",
+            origin: "written by hand for the v2 step (spec 124 § 18, ADR-10374, format batch 3)",
+            exercises: "the top-level `pause:` patch with DO27's policy of § 5.4: rights, a request routing, the either-first budget, resume rights, both countdowns and every remaining field",
+        ),
+    ],
+)

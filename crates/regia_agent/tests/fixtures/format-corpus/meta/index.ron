@@ -1,0 +1,29 @@
+(
+    format: "meta",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "a v1 sidecar migrates to v3 (ADR-7819, ADR-10405): no lossless_clips key, so only the version moves",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "v2 migrates to v3 by a version stamp (ADR-10405): lossless_clips and the clip row stay",
+        ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "the v2 fixture with format_version stamped to 3 (ADR-10405)",
+            exercises: "the current version: bias and clustering are optional keys inside settings",
+        ),
+        (
+            version: 3,
+            file: "v3-fracture-sites.ron",
+            origin: "written for ADR-10569 from the v2 fixture; folded into the one v3 step beside v3.ron by integ-v08c (ADR-10705), v3.ron stays byte-identical",
+            exercises: "the current version: a fracture block with a box support rule (support_box) and an impact site choice (sites)",
+        ),
+    ],
+)

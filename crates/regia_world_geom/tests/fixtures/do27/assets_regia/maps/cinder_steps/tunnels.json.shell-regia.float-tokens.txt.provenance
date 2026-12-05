@@ -1,0 +1,3 @@
+Portions copied from Direct Order 27 (assets_regia/maps/cinder_steps/tunnels.json.shell-regia.float-tokens.txt, commit c7926b79), ADR-8012.
+L4 immutable as-is P3 test fixture, ADR-8194.
+blake3 = f58f74f8408ba514e9f793e19f02b5d2da0bb4ca684b60eb4977cfeaa539248b

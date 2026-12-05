@@ -1,0 +1,20 @@
+// Regia Engine licence descriptor (spec 125 § 8, schema 1; ADR-10225, ADR-10811).
+// `LICENSE` (the Mozilla Public License 2.0) is the binding text; `sha256` is its SHA-256, and a test checks the two
+// agree. Regia Engine asks no one to accept anything (ADR-10225 item 9), so `requires_acceptance` is false and
+// `regia licence accept` records `how: "not_required"` without a prompt. The summary restates
+// `book/user-guide/licensing.md` ("The short version"); `regia licence accept`, `regia licence export-record` and
+// `regia package` refuse a release whose summary is still the placeholder `(owner to write)`.
+(
+    version: "MPL-2.0",
+    title: "Mozilla Public License 2.0",
+    sha256: "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85",
+    requires_acceptance: false,
+    summary: [
+        "Regia Engine is open source under the Mozilla Public License 2.0 (MPL-2.0). The licence text in `LICENSE` is what counts; this summary is not legal advice.",
+        "Your own game code, tools and plugins stay yours, under any terms you like, and can be closed source.",
+        "When you ship a game, tell players where Regia Engine's source code is. `regia package` writes this for you.",
+        "If you change one of Regia Engine's own files and ship it, share the source of the files you changed, under the MPL.",
+        "Template and sample code is MIT-0 and their assets are CC0. The documentation is CC-BY-4.0.",
+        "There is no fee, no royalty, no revenue report and nothing to sign or accept to use the engine.",
+    ],
+)

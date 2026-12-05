@@ -1,0 +1,12 @@
+# What a staged leg skips: tests that spawn build-host binaries or read the source tree (docs, sources), so
+# they cannot run off the build host. Each still runs on the native legs (legs.sh native).
+#   bin:<test target>   skips the whole executable
+#   <name>              libtest --skip <name> (substring match) on every executable
+# Never add a determinism golden or pin here.
+bin:ai_arena_runner
+bin:switch_package_math_status
+bin:det_navmesh_book_copy
+bin:allocation_counter_copy
+det_module_imports_only_std_serde_tracing_and_the_lockstep_kit
+the_allocation_counter_is_the_audited_copy
+stage_a_bits_are_the_same_with_and_without_stage_b

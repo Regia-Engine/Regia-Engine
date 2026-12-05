@@ -1,0 +1,4 @@
+# UI text scan allowlist (crates/regia_editor/tests/ui_text_scan.rs, ADR-8586).
+# One row per legitimate exception: file (relative to src) | flagged text | reason.
+project_settings.rs | (base_url) | names the Regia.toml key the Chunk host field writes, which people edit by hand too
+chunks_panel.rs | ({}) | the why box's `reason` is the one-word rule kind (`rule`, `follows`, `entry`) people read with the chunk, not an error code

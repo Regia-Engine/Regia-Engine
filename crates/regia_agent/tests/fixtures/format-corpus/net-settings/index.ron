@@ -1,0 +1,35 @@
+(
+    format: "net-settings",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 5,
+            file: "v5.ron",
+            origin: "v4.ron with the version stamp and prediction.max_correction_speed_mps added, ADR-10900",
+            exercises: "the current version: the correction speed cap (presentation only)",
+        ),
+    ],
+)

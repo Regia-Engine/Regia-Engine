@@ -1,0 +1,63 @@
+(
+    format_version: 5,
+    parameters: [
+        ("GripTarget", Vec3((0.15, 1.35, -0.45))),
+        ("FootTargetL", Vec3((0.12, 0.08, 0.05))),
+        ("FootTargetR", Vec3((-0.12, 0.2, -0.25))),
+        ("KneePoleR", Vec3((-0.1, 0.5, -1.0))),
+        ("StepWeight", Float(1.0)),
+        ("BodyIkWeight", Float(1.0)),
+        ("ElbowPoleL", Vec3((0.6, 1.0, 0.2))),
+        ("GripWeight", Float(1.0)),
+    ],
+    root: HandGrip((
+        inner: FullBodyIk((
+            inner: Clip((
+                clip: "Idle",
+                looping: true,
+                speed: 1.0,
+                sync_group: None,
+            )),
+            effectors: [
+                (
+                    root: "spine_02",
+                    tip: "hand_r",
+                    target: Param("GripTarget"),
+                ),
+                (
+                    root: "thigh_l",
+                    tip: "foot_l",
+                    target: Param("FootTargetL"),
+                ),
+                (
+                    root: "thigh_r",
+                    tip: "foot_r",
+                    target: Param("FootTargetR"),
+                    pole: Some("KneePoleR"),
+                    weight_param: Some("StepWeight"),
+                ),
+            ],
+            solver: Fabrik,
+            passes: 6,
+            iterations: 24,
+            tolerance: 0.001,
+            limits: Some(PerJoint([
+                (
+                    joint: "spine_02",
+                    limit: Cone(
+                        max_swing: 0.5,
+                        min_twist: -0.3,
+                        max_twist: 0.3,
+                    ),
+                ),
+            ])),
+            weight_param: Some("BodyIkWeight"),
+        )),
+        hand: ("upperarm_l", "lowerarm_l", "hand_l"),
+        attach: "hand_r",
+        offset: (0.0, 0.02, -0.28),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        pole: Some("ElbowPoleL"),
+        weight_param: Some("GripWeight"),
+    )),
+)

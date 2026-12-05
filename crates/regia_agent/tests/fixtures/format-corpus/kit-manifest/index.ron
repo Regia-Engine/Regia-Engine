@@ -1,0 +1,17 @@
+(
+    format: "kit-manifest",
+    entries: [
+        (
+            version: 1,
+            file: "v1.json",
+            origin: "handwritten v0.7.0 kit.json with format_version written as 1 (the v0.7.0 file omitted the key; the migrator treats a missing key as 1), ADR-10404",
+            exercises: "a version 1 manifest gains format_version 2 and keeps its other keys",
+        ),
+        (
+            version: 2,
+            file: "v2.json",
+            origin: "handwritten current kit.json (ADR-10404): format_version 2 and grid_m",
+            exercises: "the current version: grid_m is a known field and loads",
+        ),
+    ],
+)

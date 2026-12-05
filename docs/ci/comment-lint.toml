@@ -1,0 +1,329 @@
+# `cargo xtask comment-lint` allowlist (ADR-12214, docs/04-conventions.md § 16).
+#
+# One row per comment line that a rule hits but that states a technical fact (a pinned value that looks like
+# a SHA, a date that is part of a data format). `text` is a substring of the comment line; `reason` says why
+# the line is a code fact. A row that matches no hit is reported as stale.
+#
+# [[allow]]
+# path = "crates/regia_x/src/lib.rs"
+# rule = "date"
+# text = "2038-01-19"
+# reason = "the 32-bit time_t overflow date the clamp guards"
+
+[[allow]]
+path = "crates/regia_templates/templates/windows_build.rs"
+rule = "date"
+text = "seen on Windows 11, MSVC, 2026-11-10"
+reason = "the file is copied into projects and pinned by its FNV-1a hash (CURRENT_HASH in regia_templates); a comment edit is a new script version for upgrade-project"
+
+[[allow]]
+path = "crates/regia_release_chunks/src/sign_tests/tests.rs"
+rule = "date"
+text = "The date is an argument, `2026-11-18`."
+reason = "the fixed signing date the tests pass in"
+
+[[allow]]
+path = "crates/regia_platform/src/platform/tz_rules.rs"
+rule = "date"
+text = "Winter 2026-01-15 12:00Z is EST"
+reason = "the test instant the US Eastern standard offset is checked at"
+
+[[allow]]
+path = "crates/regia_platform/src/platform/tz_rules.rs"
+rule = "date"
+text = "DST starts Sunday 2026-03-08"
+reason = "the US Eastern DST transition instant the test asserts"
+
+[[allow]]
+path = "crates/regia_platform/src/platform/tz_rules.rs"
+rule = "date"
+text = "2026-03-29 and 2026-10-25"
+reason = "the EU last-Sunday transition dates the test asserts"
+
+[[allow]]
+path = "crates/regia_scene/tests/legacy_brand.rs"
+rule = "release"
+text = "A level written by the v0.1.29 engine"
+reason = "names the legacy pre-rename format the fixture holds"
+
+[[allow]]
+path = "crates/regia_editor/src/inspector/impls.rs"
+rule = "sha"
+text = "bevy-inspector-egui, commit ac67298"
+reason = "MIT/Apache attribution header of the bevy-inspector-egui 0.37.0 port: upstream repository URL and commit"
+
+[[allow]]
+path = "crates/regia_editor/src/inspector/reflect_ui.rs"
+rule = "sha"
+text = "bevy-inspector-egui, commit ac67298"
+reason = "MIT/Apache attribution header of the bevy-inspector-egui 0.37.0 port: upstream repository URL and commit"
+
+[[allow]]
+path = "crates/regia_editor/src/inspector/egui_utils.rs"
+rule = "sha"
+text = "bevy-inspector-egui, commit ac67298"
+reason = "MIT/Apache attribution header of the bevy-inspector-egui 0.37.0 port: upstream repository URL and commit"
+
+[[allow]]
+path = "crates/regia_editor/src/inspector/dropdown.rs"
+rule = "sha"
+text = "bevy-inspector-egui, commit ac67298"
+reason = "MIT/Apache attribution header of the bevy-inspector-egui 0.37.0 port: upstream repository URL and commit"
+
+[[allow]]
+path = "crates/regia_editor/src/inspector/options.rs"
+rule = "sha"
+text = "bevy-inspector-egui, commit ac67298"
+reason = "MIT/Apache attribution header of the bevy-inspector-egui 0.37.0 port: upstream repository URL and commit"
+
+[[allow]]
+path = "crates/regia_editor/src/lib.rs"
+rule = "review"
+text = "Level review notes"
+reason = "the editor feature the `review_notes` module implements, not review history"
+
+[[allow]]
+path = "crates/regia_editor/src/review_notes/tests.rs"
+rule = "review"
+text = "fixtures for review notes"
+reason = "the editor feature the `review_notes` module implements, not review history"
+
+[[allow]]
+path = "crates/regia_editor/src/trace_timeline.rs"
+rule = "lane"
+text = "Lane name"
+reason = "a trace-timeline lane is one thread row (`main`, `render`, `worker:<n>`, `gpu`)"
+
+[[allow]]
+path = "crates/regia_editor/src/theme.rs"
+rule = "people"
+text = "piercingxx-graphite"
+reason = "file and theme id of the brand kit's Graphite theme (`piercingxx-graphite.json`) the editor theme loads"
+
+[[allow]]
+path = "crates/regia_editor/src/activity_panel.rs"
+rule = "date"
+text = "2026-11-18 12:01:02.345 UTC-05:00"
+reason = "example of the tooltip timestamp format `wall_time` prints"
+
+[[allow]]
+path = "crates/regia_editor/src/activity_panel.rs"
+rule = "date"
+text = "2026-11-17 01:49:53.750 UTC"
+reason = "the UTC time the test's pinned epoch value 1794880193750 ms decodes to"
+
+[[allow]]
+path = "crates/regia_editor/src/kit.rs"
+rule = "date"
+text = "production-plan 2026-10-18"
+reason = "example value of the kit manifest's `contract` field, the string the kit fixture holds"
+
+[[allow]]
+path = "crates/regia_render/src/lab_frame.rs"
+rule = "lane"
+text = "Four-work item folded-multiply mix"
+reason = "four independent multiply accumulators (SIMD-style lanes) of the hash, not a work lane"
+
+[[allow]]
+path = "xtask/src/alpha_triage.rs"
+rule = "date"
+text = "2026-10-12 is day 20738"
+reason = "the test input of the civil-date conversion the assert pins"
+
+[[allow]]
+path = "xtask/src/net_soak.rs"
+rule = "date"
+text = "2026-11-15 20:15:30 UTC"
+reason = "the timestamp the `utc_stamp` assert below pins"
+
+[[allow]]
+path = "xtask/src/soak/report.rs"
+rule = "date"
+text = "Year boundary: 2025-12-31"
+reason = "a year-boundary input of the UTC conversion test"
+
+[[allow]]
+path = "xtask/src/perf_budgets.rs"
+rule = "people"
+text = "(the build server 0.25 ms"
+reason = "`the build server` is the device key of the bench row in docs/perf/budgets.ron (`query_bench_1000_mixed_calls.the build server`)"
+
+[[allow]]
+path = "xtask/src/manual.rs"
+rule = "people"
+text = "embedded PiercingXX fonts"
+reason = "PiercingXX is the name of the UI kit and font set the manual embeds (`pxx-*` classes)"
+
+[[allow]]
+path = "xtask/tests/manual.rs"
+rule = "people"
+text = "PiercingXX brand:"
+reason = "PiercingXX is the name of the UI kit the manual's tokens come from (`pxx-*` classes)"
+
+[[allow]]
+path = "xtask/tests/manual.rs"
+rule = "people"
+text = "piercingxx-paper cards"
+reason = "`piercingxx-paper` is the UI kit's theme name (ADR-8585)"
+
+[[allow]]
+path = "xtask/src/release_ledger.rs"
+rule = "review"
+text = "origin/lane/sprint-v05-x"
+reason = "the ledger's branch naming: `LANE_REF_PREFIX` is the literal `origin/lane/sprint-`"
+
+[[allow]]
+path = "xtask/src/release_ledger.rs"
+rule = "lane"
+text = "Lane name (its branch is"
+reason = "the ledger row's `lane` column and field"
+
+[[allow]]
+path = "xtask/src/release_ledger.rs"
+rule = "lane"
+text = "Lane name."
+reason = "the supporting-lane row's `lane` field"
+
+[[allow]]
+path = "xtask/src/preflight.rs"
+rule = "lane"
+text = "The lane name for the wrapper hint"
+reason = "documents `lane_name`, the build wrapper's job-name argument derived from a `lane/<x>` branch"
+
+[[allow]]
+path = "xtask/src/release_notes.rs"
+rule = "release"
+text = "cargo xtask release-notes --from v0.2.13"
+reason = "a usage example of the `--from`/`--tag` flags"
+
+[[allow]]
+path = "xtask/src/release_notes.rs"
+rule = "release"
+text = "Truth checks for the v0."
+reason = "each test module checks one release's note or guide; the version names the file under test"
+
+[[allow]]
+path = "xtask/src/release_notes.rs"
+rule = "release"
+text = "\"Format changes on the v0.6 line (built)\""
+reason = "the quoted table heading the check looks for in the v0.6.0 note"
+
+[[allow]]
+path = "crates/regia_nav/src/crowd.rs"
+rule = "sha"
+text = "commit 9f4ce64458): DetourCrowd"
+reason = "the upstream Recast & Detour commit on the continuation line of the \"Portions ported from\" header (docs/ported-sources.toml)"
+
+[[allow]]
+path = "crates/regia_nav/src/tile_cache.rs"
+rule = "sha"
+text = "commit 9f4ce64458), DetourTileCache"
+reason = "the upstream Recast & Detour commit on the continuation line of the \"Portions ported from\" header (docs/ported-sources.toml)"
+
+[[allow]]
+path = "crates/regia_audio/src/occlusion.rs"
+rule = "person"
+text = "`extra` in owner order."
+reason = "`owner` is the key a non-emitter ray set is registered under (`set_extra_rays_for(owner, ...)`); owner order is the key order"
+
+[[allow]]
+path = "crates/regia_audio/src/occlusion.rs"
+rule = "person"
+text = "adds every owner's rays, in owner order"
+reason = "`owner` is the key a non-emitter ray set is registered under; owner order is the key order"
+
+[[allow]]
+path = "crates/regia_audio/src/vehicle_audio.rs"
+rule = "review"
+text = "rev-limiter"
+reason = "an engine RPM limiter, not a review id"
+
+[[allow]]
+path = "crates/regia_ui/src/loc_format.rs"
+rule = "date"
+text = "The date does not exist (`2026-02-30`)."
+reason = "the invalid calendar date the error variant documents"
+
+[[allow]]
+path = "crates/regia_ui/src/loc_format.rs"
+rule = "date"
+text = "Parses ISO 8601 / RFC 3339: `2026-11-05`"
+reason = "example inputs of the ISO 8601 / RFC 3339 parser"
+
+[[allow]]
+path = "crates/regia_net/src/connection.rs"
+rule = "person"
+text = "the lead must be paid for"
+reason = "the repair lead of rate control (how far a repair runs ahead of a poll), not a person"
+
+[[allow]]
+path = "crates/regia_net/src/relevance.rs"
+rule = "person"
+text = "owner rule, denies (peer and group)"
+reason = "the entity-owner rule of the spec 72 § 5.1 relevance precedence (network ownership), not a person"
+
+[[allow]]
+path = "crates/regia_net/src/relevance.rs"
+rule = "person"
+text = "1. Owner rule."
+reason = "first step of the spec 72 § 5.1 relevance precedence: the entity-owner rule (network ownership)"
+
+[[allow]]
+path = "crates/regia_net/src/feedback.rs"
+rule = "person"
+text = "for the lead correction"
+reason = "the client clock-lead correction (how far the client runs ahead of the server tick), not a person"
+
+[[allow]]
+path = "crates/regia_net/tests/relevance_scale.rs"
+rule = "person"
+text = "holds its entity wherever it is (owner rule)"
+reason = "the spec 72 § 5.1 entity-owner relevance rule: the owning client always holds its entity"
+
+[[allow]]
+path = "crates/regia_detsim/src/math/cr_atan2f.rs"
+rule = "sha"
+text = "commit 567e1efc10401e672029eeab01a295471324ad3a"
+reason = "upstream CORE-MATH source citation in the MIT attribution header (the licence is named on the next line)"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/doctor.rs"
+rule = "date"
+text = "expiring 2026-12-01 20:53 UTC"
+reason = "the ExpirationDate the PROFILE_XML test fixture holds"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/doctor.rs"
+rule = "date"
+text = "2026-11-25 00:00 UTC: the profile above is valid"
+reason = "the instant the NOV_25 test timestamp encodes"
+
+[[allow]]
+path = "crates/regia_cli/src/commands/doctor.rs"
+rule = "date"
+text = "2026-12-02 00:00 UTC: it has expired"
+reason = "the instant the DEC_02 test timestamp encodes"
+
+[[allow]]
+path = "crates/regia_framework/src/fog_relevance.rs"
+rule = "person"
+text = "the net owner rule runs first"
+reason = "network ownership (`NetOwner`) relevance rule, a code term"
+
+[[allow]]
+path = "crates/regia_framework/src/feedback/native.rs"
+rule = "date"
+text = "2026-10-21 16:26:40 UTC"
+reason = "the instant the crash_ms test timestamp encodes"
+
+[[allow]]
+path = "crates/regia_framework/src/feedback/zip.rs"
+rule = "date"
+text = "2026-10-09 12:34:56 UTC"
+reason = "the instant the dos_time test input encodes"
+
+[[allow]]
+path = "crates/regia_framework/tests/match_results.rs"
+rule = "date"
+text = "2026-11-18 00:00:00 UTC."
+reason = "the instant the DAY test timestamp encodes"

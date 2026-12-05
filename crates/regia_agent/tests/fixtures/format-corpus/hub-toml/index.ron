@@ -1,0 +1,35 @@
+(
+    format: "hub-toml",
+    entries: [
+        (
+            version: 1,
+            file: "v1.toml",
+            origin: "hand-written from the v1 contract, ADR-8648",
+            exercises: "version 1 still loads, with the v3 and v4 limits at their defaults; upgrade-project migrates it to version 4 with relay.enabled false",
+        ),
+        (
+            version: 2,
+            file: "v2.toml",
+            origin: "the default hub.toml a fresh package stages, ADR-10397",
+            exercises: "the released v0.7.1/v0.7.2 version: relay enabled, port 7812, ban file and log dir; upgrade-project rewrites its version to 4",
+        ),
+        (
+            version: 2,
+            file: "v2-ceiling.toml",
+            origin: "DEFAULT_HUB_TOML of ADR-10900 on the unreleased v0.8 line, which numbered its ceiling keys v2 (renamed from v2.toml by ADR-11115)",
+            exercises: "a v0.8 dev v2 file: the ceiling keys load under version 2, no relay table means the relay is on, upgrade-project rewrites its version to 4",
+        ),
+        (
+            version: 3,
+            file: "v3.toml",
+            origin: "DEFAULT_HUB_TOML of the v0.7.x forward merge (ADR-11115): v2 plus the ADR-10900 ceiling keys",
+            exercises: "retained v3: loads with the v4 address limits at their defaults; upgrade-project rewrites its version to 4",
+        ),
+        (
+            version: 4,
+            file: "v4.toml",
+            origin: "DEFAULT_HUB_TOML of ADR-11098, numbered v4 by ADR-12164",
+            exercises: "the current version: positive address-scoped lobby/ask limits and a fixed pending deadline",
+        ),
+    ],
+)

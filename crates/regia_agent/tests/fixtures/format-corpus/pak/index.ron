@@ -1,0 +1,17 @@
+(
+    format: "pak",
+    entries: [
+        (
+            version: 1,
+            file: "v1.fpak",
+            origin: "built like crates/regia_asset/tests/fuzz.rs pak_fixture: a raw and an lz4 entry, a manifest and a dependency",
+            exercises: "the v1 TOC (entries without a hash, ADR-10539): it decodes with hash 0 on every entry and reads without a per-entry check",
+        ),
+        (
+            version: 2,
+            file: "v2.fpak",
+            origin: "built like crates/regia_asset/tests/fuzz.rs pak_fixture: a raw and an lz4 entry with their v2 entry hashes, a manifest and a dependency",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+    ],
+)

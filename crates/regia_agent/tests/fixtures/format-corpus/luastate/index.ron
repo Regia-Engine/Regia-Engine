@@ -1,0 +1,17 @@
+(
+    format: "luastate",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "frozen copy of the fuzz-target fixture of regia_script_lua::fuzz",
+            exercises: "v1 migrates to v2 (ADR-10405): each entry gains mount absent",
+        ),
+        (
+            version: 2,
+            file: "v2.bin",
+            origin: "hand-written empty v2 container (ADR-10405): RLST, version 2, postcard of no mods",
+            exercises: "the current version: an empty mod list decodes and the container is version 2",
+        ),
+    ],
+)

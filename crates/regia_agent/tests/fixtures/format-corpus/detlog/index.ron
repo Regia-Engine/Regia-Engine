@@ -1,0 +1,17 @@
+(
+    format: "detlog",
+    entries: [
+        (
+            version: 1,
+            file: "v1.detlog",
+            origin: "hand-written RGDS input-log frame at version 1 (no start save, no log id, no content hash)",
+            exercises: "a version-1 log reads through the version-2 header with start_save absent and zero log_id and content_hash, and is not rewritten",
+        ),
+        (
+            version: 2,
+            file: "v2.detlog",
+            origin: "hand-written RGDS input-log frame at version 2 with start_save, log_id and content_hash set",
+            exercises: "the current input-log body: the three version-2 fields round-trip",
+        ),
+    ],
+)

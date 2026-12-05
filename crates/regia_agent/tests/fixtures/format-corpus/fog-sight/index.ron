@@ -1,0 +1,17 @@
+(
+    format: "fog-sight",
+    entries: [
+        (
+            version: 0,
+            file: "v0.ron",
+            origin: "hand-written version-0 sight table (ADR-10405)",
+            exercises: "version 0 stamps to v1",
+        ),
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "hand-written current sight table (ADR-10405)",
+            exercises: "the current version: class radii and one kind row",
+        ),
+    ],
+)

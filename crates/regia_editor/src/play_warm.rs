@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The play session's runtime renderer, warmed off the UI thread for a possessed game camera
+//! (PO-323, `v08-po-splitscreen-first-frame`).
+//!
+//! Every play session draws through a fresh [`RuntimeRenderer`] (`crate::pie`). With one player in
+//! a level without a camera the viewport looks through the editor camera: the editor look, an LDR
+//! forward pass with no post stack. Split-screen players (PIE's stand-in cameras) and a level's
+//! own camera are game cameras: the game's post stack over an HDR forward pass, a second forward
+//! pipeline set. The first frame through a game camera compiled that set on the UI thread:
+//! `menu:Play/Players/2 players` took 18.6-23.8 s on an RTX 5080 in `editor-smoke` while
+//! Players/1, 3 and 4 took under 1.2 s (the driver's pipeline cache held their sets by then).
+//!
+//! Now, once the edit world has a render device and no play session runs, [`tick`] extracts the
+//! edit world's frame through a stand-in game camera (the editor camera's eye, the post a plain
+//! game camera gets, the viewport's quality preset) and warms a [`RuntimeRenderer`] with it on a
+//! registered GPU worker thread (`regia-play-warm`): the whole-pane and the split-screen draws a
+//! possessed pane makes, nothing else. The next play session that looks through a game camera
+//! ([`session_looks_through_game_camera`]) adopts that renderer ([`take`]) instead of a fresh one,
+//! so its first possessed frame (split-screen included) creates no forward set; the warm after it
+//! is armed when the session ends. While the warm runs it also fills the driver's pipeline cache,
+//! so a session that starts before it ends compiles less on its first frame. A session that starts before the warm is done takes
+//! a fresh renderer, exactly as before. Nothing here changes what a frame draws.
+
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+use regia_ecs::prelude::World;
+use regia_render::{ExtractedFrame, PostSettings, RenderDevice, RuntimeRenderer};
+
+use crate::views::{ViewCamera, ViewKind, ViewportLayout};
+
+/// The colour format the viewport's play pictures are drawn in (`render_pane_core`'s offscreen
+/// targets and the split-screen composite).
+const WARM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// What the warm is doing ([`PlayWarmStatus::state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayWarmState {
+    /// No warm has started (no render device yet, or a session runs).
+    #[default]
+    Idle,
+    /// A renderer is being warmed on the `regia-play-warm` thread.
+    Warming,
+    /// A warmed renderer waits for the next play session.
+    Ready,
+}
+
+impl PlayWarmState {
+    /// The protocol name: `idle`, `warming` or `ready`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Warming => "warming",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+/// The warm's counters, for the agent surface (`editor.play_state` `play_renderer`) and tests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayWarmStatus {
+    /// What the warm is doing now.
+    pub state: PlayWarmState,
+    /// Warms started since the editor started.
+    pub warms: u64,
+    /// Play sessions that adopted a warmed renderer.
+    pub adopted: u64,
+    /// Play sessions that started with a fresh renderer (no warmed one was ready).
+    pub fresh: u64,
+    /// The last finished warm's wall time on its thread, milliseconds.
+    pub last_ms: Option<f32>,
+    /// Pipelines the last finished warm created.
+    pub last_pipelines: Option<u64>,
+    /// The last warm's error, if it failed (the next session then takes a fresh renderer).
+    pub last_error: Option<String>,
+}
+
+/// The process's warm: the ready renderer (with its device id) and the counters.
+#[derive(Default)]
+struct Slot {
+    /// The device id the running or ready warm belongs to.
+    device: Option<u64>,
+    running: bool,
+    ready: Option<RuntimeRenderer>,
+    /// The last warm for [`Self::device`] was used up (a session took or missed it) or failed
+    /// before a session asked: a failed warm is not retried until the next session start.
+    spent: bool,
+    status: PlayWarmStatus,
+}
+
+fn slot() -> &'static (Mutex<Slot>, Condvar) {
+    static SLOT: std::sync::OnceLock<(Mutex<Slot>, Condvar)> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| (Mutex::new(Slot::default()), Condvar::new()))
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Slot> {
+    slot().0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Once per edit frame (the editor's `Update`, windowed and headless): starts a warm when the edit
+/// world has a render device and a [`RuntimeRenderer`] (play draws through one), no play session
+/// runs, and no warm for this device is running or ready. The extraction runs here, on the
+/// calling thread (a few milliseconds); the warm itself runs on `regia-play-warm`.
+pub fn tick(world: &mut World) {
+    if !world.contains_resource::<RuntimeRenderer>() {
+        return;
+    }
+    let Some(device) = world.get_resource::<RenderDevice>().cloned() else {
+        return;
+    };
+    if world
+        .get_resource::<crate::pie::PieStatus>()
+        .is_some_and(|status| status.mode.is_some())
+    {
+        return;
+    }
+    let id = device.device_id();
+    {
+        let mut slot = lock();
+        let same = slot.device == Some(id);
+        // Running, waiting for a session, or failed since the last session: nothing to start.
+        if same && (slot.running || slot.ready.is_some() || !slot.spent) {
+            return;
+        }
+        // A renderer warmed on another device is no use to this one.
+        slot.ready = None;
+        slot.device = Some(id);
+        slot.running = true;
+        slot.spent = false;
+        slot.status.state = PlayWarmState::Warming;
+        slot.status.warms += 1;
+    }
+    let _span = tracing::info_span!(target: "regia_editor", "play_warm_extract").entered();
+    let frame = warm_frame(world);
+    let spawned =
+        regia_platform::GpuWorkerBuilder::new("regia-play-warm").spawn(move |_| run(&device, &frame));
+    if let Err(err) = spawned {
+        tracing::warn!(target: "regia_editor", "the play renderer warm did not start: {err}");
+        finish(id, None, Some(err.to_string()), 0.0, 0);
+    }
+}
+
+/// The warm itself, on the `regia-play-warm` thread.
+fn run(device: &RenderDevice, frame: &ExtractedFrame) {
+    let _span = tracing::info_span!(target: "regia_editor", "play_warm").entered();
+    let started = Instant::now();
+    let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+    let mut renderer = RuntimeRenderer::default();
+    let result = warm_views(device, &mut renderer.0, frame);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    let pipelines = regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before);
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                target: "regia_editor",
+                "play renderer warmed for a game camera: {pipelines} pipelines in {ms:.0} ms"
+            );
+            finish(device.device_id(), Some(renderer), None, ms, pipelines);
+        }
+        Err(err) => {
+            // The next session takes a fresh renderer and builds what it draws, as before.
+            tracing::warn!(target: "regia_editor", "the play renderer warm failed: {err}");
+            finish(device.device_id(), None, Some(err.to_string()), ms, pipelines);
+        }
+    }
+}
+
+/// The warm's picture size: pipelines do not depend on it, and the play frame allocates its own
+/// targets at the pane's size (cheap next to a compile).
+const WARM_SIZE: [u32; 2] = [256, 144];
+
+/// Draws `frame`'s game camera the two ways a possessed pane draws a play world
+/// (`crate::render`): the whole pane (one player, a level's or game's camera) and two side-by-side
+/// split-screen views composited into one target, twice each (the passes that need a temporal
+/// history are built by the second), with the renderer state the pane installs. Only what those
+/// frames draw is built, nothing a full game warm adds for later (`FrameRenderer::warm_extracted`
+/// also builds probe captures, mid-play effects and level graphs: 43 s instead of the frames' own
+/// pipelines on an RTX 5080 in `editor-smoke`).
+fn warm_views(
+    device: &RenderDevice,
+    renderer: &mut regia_render::FrameRenderer,
+    frame: &ExtractedFrame,
+) -> Result<(), regia_render::RenderError> {
+    // Deferred variants the frames meet are built here, not left for the play frame.
+    let _blocking = regia_render::pipeline_warm::blocking_scope();
+    renderer.set_outdoor(frame.outdoor.clone());
+    renderer.set_interior_scene(frame.enclosure.clone());
+    renderer.set_morph_instances(&frame.morphs);
+    renderer.set_lights_views(&frame.lights_views);
+    renderer.set_mask_decals(&frame.mask_decals);
+    let mut split = frame.clone();
+    let Some(view) = frame.views.first() else {
+        return Ok(());
+    };
+    let halves = [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]];
+    split.views = [(0, halves[0]), (1, halves[1])]
+        .into_iter()
+        .map(|(order, viewport)| regia_render::ExtractedView {
+            viewport,
+            order,
+            clear: order == 0,
+            ..view.clone()
+        })
+        .collect();
+    let [width, height] = WARM_SIZE;
+    for _ in 0..2 {
+        let scene = frame.frame_scene(0, width, height);
+        renderer.begin_offscreen_live(device, &scene, WARM_FORMAT)?;
+        crate::render::render_split_views(device, renderer, &split, &halves, width, height)?;
+    }
+    // The first play frame starts without the warm frames' history, like a fresh renderer's.
+    renderer.camera_cut();
+    device.wait_idle()
+}
+
+/// Whether a session started with `options` looks through a game camera in a possessed pane, so
+/// it should adopt the warmed renderer: Play (Simulate keeps the editor camera) with split-screen
+/// players, a game crate (which may spawn its own camera), or a window camera in the level.
+#[must_use]
+pub fn session_looks_through_game_camera(
+    world: &mut World,
+    options: &crate::pie::PlayOptions,
+    game: bool,
+) -> bool {
+    if options.kind != crate::pie::PlayKind::Play {
+        return false;
+    }
+    options.players > 1
+        || game
+        || world
+            .query::<&regia_render::Camera>()
+            .iter(world)
+            .any(|camera| matches!(camera.target, regia_render::RenderTarget::Window))
+}
+
+fn finish(device: u64, renderer: Option<RuntimeRenderer>, error: Option<String>, ms: f32, pipelines: u64) {
+    let (mutex, changed) = slot();
+    let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.running = false;
+    if slot.device == Some(device) {
+        slot.status.state = if renderer.is_some() {
+            PlayWarmState::Ready
+        } else {
+            PlayWarmState::Idle
+        };
+        slot.ready = renderer;
+    }
+    slot.status.last_ms = Some(ms);
+    slot.status.last_pipelines = Some(pipelines);
+    slot.status.last_error = error;
+    drop(slot);
+    changed.notify_all();
+}
+
+/// The warmed renderer for a play session on `device`, once; `None` (counted as a fresh start)
+/// while the warm runs, after it failed, or for another device. `crate::pie` calls it when it
+/// builds the play world.
+#[must_use]
+pub fn take(device: &RenderDevice) -> Option<RuntimeRenderer> {
+    let mut slot = lock();
+    let ready = if slot.device == Some(device.device_id()) {
+        slot.ready.take()
+    } else {
+        None
+    };
+    // The next edit frame with no session warms again (a failed warm, too).
+    slot.spent = true;
+    if ready.is_some() {
+        slot.status.adopted += 1;
+        slot.status.state = PlayWarmState::Idle;
+    } else {
+        slot.status.fresh += 1;
+    }
+    ready
+}
+
+/// The warm's state and counters now.
+#[must_use]
+pub fn status() -> PlayWarmStatus {
+    lock().status.clone()
+}
+
+/// Blocks until no warm runs (for the agent's waits and tests; never call it from a UI frame).
+pub fn wait_idle() {
+    let (mutex, changed) = slot();
+    let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while slot.running {
+        slot = changed
+            .wait(slot)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// The edit world's frame as a possessed viewport would draw it through a plain game camera at
+/// the editor camera's place: one full window view with the post a game camera gets, and the
+/// quality `crate::render` gives a possessed pane.
+fn warm_frame(world: &mut World) -> ExtractedFrame {
+    let layout = world
+        .get_resource::<ViewportLayout>()
+        .cloned()
+        .unwrap_or_default();
+    let camera = world
+        .get_resource::<crate::viewport::EditorCamera>()
+        .cloned()
+        .unwrap_or_default();
+    let mut frame = crate::render::extract(world);
+    let view = ViewCamera::of(ViewKind::Perspective, &camera);
+    frame.views = vec![regia_render::ExtractedView {
+        camera: regia_render::ExtractedCamera {
+            eye: view.eye.to_array(),
+            target: view.target.to_array(),
+            fov_y: view.fov_y,
+            near: view.near,
+            far: view.far,
+        },
+        viewport: [0.0, 0.0, 1.0, 1.0],
+        order: 0,
+        clear: true,
+        target: regia_render::ExtractedTarget::Window,
+        layer_mask: u32::MAX,
+        post: game_camera_post(world),
+    }];
+    frame.quality = crate::render::possessed_frame_quality(world, &layout, 0);
+    frame
+}
+
+/// The post settings the runtime extraction gives a window camera with no lens, lens effects or
+/// post volume: the project's render settings, the level's look and colour table, and the
+/// profile's lens-effect gate.
+fn game_camera_post(world: &World) -> PostSettings {
+    let settings = world
+        .get_resource::<regia_render::RenderSettings>()
+        .cloned()
+        .unwrap_or_default();
+    let mut post = settings.resolve_post();
+    if let Some(level) = world.get_resource::<regia_scene::level::LevelSettings>() {
+        regia_render::apply_level_look(&mut post, &level.look);
+    }
+    if let Some(lut) = world
+        .get_resource::<regia_render::LevelColorLut>()
+        .and_then(|l| l.lut.clone())
+    {
+        post.lut = Some(lut);
+    }
+    regia_render::gate_lens_effects(&mut post, &settings.profile);
+    post
+}

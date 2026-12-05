@@ -1,0 +1,7 @@
+(
+    format_version: 1,
+    unit_m: 150.0,
+    on_foot_m: 60.0,
+    building_m: 200.0,
+    kinds: [(kind: "scout", radius_m: 80.0)],
+)

@@ -1,0 +1,23 @@
+(
+    format: "terrain-mesh-layers",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "v1 reads as v2: render_only false and cover absent",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "ADR-10408: one canonical layer and one render-only shell with a cover",
+            exercises: "v2 round trip: render_only and cover survive a load and a write",
+        ),
+        (
+            version: 2,
+            file: "v2-passages.ron",
+            origin: "ADR-10408: identity step of the passages suffix; TunnelLayout.version stays 2",
+            exercises: "a passages file at family version 2 loads through the passages reader",
+        ),
+    ],
+)

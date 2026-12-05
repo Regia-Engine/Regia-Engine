@@ -1,0 +1,14 @@
+(
+    format_version: 2,
+    defaults: (
+        materials: Some((default_roughness: Some(0.5))),
+        input_limits: Some((max_decoded_bytes: Some(1073741824), max_external_bytes: Some(536870912))),
+    ),
+    assets: [
+        (
+            glob: "assets/vehicles/**",
+            geometry: Some((max_findings: Some(16384))),
+            input_limits: Some((max_accessors: Some(32768), max_work: Some(4294967296))),
+        ),
+    ],
+)

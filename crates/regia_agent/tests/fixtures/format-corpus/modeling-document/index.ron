@@ -1,0 +1,11 @@
+(
+    format: "modeling-document",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "handwritten for format version 1 in the canonical writer's layout; the regia_asset_pipeline modeling_document tests and the modeling_document_ron fuzz test read this file",
+            exercises: "the current version: a Primitive seed (shape and size), an export path, a welded eight-vertex cube with UV0 (including a negative zero and a value with no short decimal form), twelve triangles and three material slots",
+        ),
+    ],
+)

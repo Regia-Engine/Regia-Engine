@@ -1,0 +1,33 @@
+// dsp-graph v1 (config/audio_graph.ron, spec 130 § 4, ADR-10313): every modulator kind, every live target,
+// a curve, a disabled modulation, two modulations on one target, and every layout field.
+(
+    format_version: 1,
+    tick_hz: 120,
+    modulators: [
+        (name: "wind", lfo: Some((shape: Sine, rate_hz: 0.11, phase: 0.25))),
+        (name: "pulse", lfo: Some((shape: Square, rate_hz: 2.0))),
+        (name: "gusts", random: Some((rate_hz: 4.0, seed: 9001))),
+        (name: "loud_world", bus_meter: Some((bus: "World", figure: PeakDb, attack_secs: 0.05, release_secs: 0.4))),
+        (name: "music_rms", bus_meter: Some((bus: "Music", figure: RmsDb))),
+        (name: "rpm", patch_param: Some((patch: "audio/rover", parameter: "rpm"))),
+        (name: "depth", game_param: Some((name: "water_depth"))),
+        (name: "trim", constant: Some((value: -3.5))),
+    ],
+    modulations: [
+        (target: BusFilterCutoff(bus: "Ambience"), from: "wind", amount: 2200.0,
+         curve: Some([(-1.0, 0.2), (0.0, 0.9), (1.0, 1.8)])),
+        (target: BusFilterCutoff(bus: "Ambience"), from: "gusts", amount: 300.0),
+        (target: SendLevel(bus: "Sfx", send: "Reverb"), from: "loud_world", amount: 3.0),
+        (target: BusVolume(bus: "Music"), from: "depth", amount: -0.5),
+        (target: BusVolume(bus: "Music"), from: "trim", amount: 1.0, enabled: false),
+        (target: PatchParameter(patch: "audio/rover", parameter: "load"), from: "rpm", amount: 0.001),
+        (target: BusVolume(bus: "World"), from: "pulse", amount: 1.5),
+        (target: BusVolume(bus: "Ui"), from: "music_rms", amount: 0.25),
+    ],
+    layout: (
+        nodes: { "bus:World": (x: 40.0, y: 120.0), "mod:wind": (x: -260.0, y: 90.0) },
+        notes: [((x: -80.0, y: -40.0), "underwater wind bed")],
+        view: "free",
+        patches: { "audio/rover": { "motor": (x: 60.0, y: 20.0) } },
+    ),
+)

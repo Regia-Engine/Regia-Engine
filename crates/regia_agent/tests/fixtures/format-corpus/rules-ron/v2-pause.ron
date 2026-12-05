@@ -1,0 +1,37 @@
+// The v2 step of `.rules.ron` (spec 124 § 18, ADR-10374): the top-level `pause:` patch, every
+// `PausePolicy` field optional (here: DO27's shape of § 5.4). v1 files have no `pause` field;
+// the v1 -> v2 migrator rewrites the version number only.
+(
+    format_version: 2,
+    id: "paused",
+    name_key: "mode.paused",
+    skeleton: "ctf",
+    pause: (
+        enabled: true,
+        rights: [Host, Role("commander")],
+        // A newtype of a struct is unwrapped (`unwrap_variant_newtypes`), the same as `Scored(enemy: ...)`.
+        without_right: Request(to: Holders, expires_after_s: 15.0, charge: Approver),
+        budget: (max_pauses: Some(3), max_total_s: Some(600.0), exempt: [], fresh_for_new_occupant: true),
+        resume: (
+            pauser: true,
+            host: true,
+            admins: true,
+            holders: false,
+            anyone_after_s: None,
+            without_right: Request(to: Holders, expires_after_s: 15.0, charge: Approver),
+        ),
+        countdown: (resume_s: 3.0, timeout_s: 10.0, interruptible: true),
+        auto_resume_after_s: None,
+        orphan_resume_after_s: 60.0,
+        on_pauser_leave: Keep,
+        abuse: (ctl_per_s: 4, ctl_burst: 8, breach_after: 64, min_running_s: 5.0, request_cooldown_s: 10.0, vote_cooldown_s: 30.0, max_open_requests: 8),
+        while_paused: (commands: Refuse),
+        on_load: Paused,
+    ),
+    session: (
+        flow: (start_delay_ticks: 300),
+        objectives: (capture_limit: 5),
+    ),
+    win_conditions: [],
+    options: [],
+)

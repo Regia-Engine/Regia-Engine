@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Account remap for a plain cargo build (ADR-10606).
+#
+# rustc's --remap-path-prefix does not see env! values, and the workspace config
+# only rewrites directory roots, so /home/<account>/... becomes /builder/<account>/...
+# This wrapper appends --remap-path-prefix=$HOME=/builder (and $USERPROFILE=/builder)
+# after cargo's flags unless that exact from-prefix is already present. regia package
+# already passes the home prefix and then the cargo home, the workspace and the target
+# directory; those later prefixes stay last (rustc uses the last match, not the longest).
+#
+# On Windows, Rust runs .cargo/remap-rustc.exe (tools/remap-rustc/main.rs, same rules)
+# when that file exists. Do not replace this script with a .cmd: Rust runs batch
+# wrappers through cmd.exe, whose command line stops at 8191 characters.
+#
+# REGIA_REMAP_RUSTC_DRY_RUN=1 prints the final argv, NUL-separated, rustc first, and
+# does not execute rustc. A home change between builds can leave stale rlibs; rebuild.
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+    echo "remap-rustc: missing rustc path" >&2
+    exit 2
+fi
+
+rustc=$1
+shift
+args=("$@")
+
+# Strip trailing slashes. "/" and "\" stay put and are not used as a prefix.
+norm_dir() {
+    local d=$1
+    while [[ $d != "/" && $d != "\\" && ( $d == */ || $d == *\\ ) ]]; do
+        d=${d%/}
+        d=${d%\\}
+    done
+    printf '%s' "$d"
+}
+
+prefix_from() {
+    local arg=$1
+    local rest got
+    [[ $arg == --remap-path-prefix=* ]] || return 1
+    rest=${arg#--remap-path-prefix=}
+    got=${rest%%=*}
+    norm_dir "$got"
+}
+
+has_from() {
+    local from=$1
+    local arg got
+    for arg in "${args[@]}"; do
+        if got=$(prefix_from "$arg"); then
+            if [[ $got == "$from" ]]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+append_home() {
+    local raw=$1
+    local dir
+    [[ -n $raw ]] || return 0
+    dir=$(norm_dir "$raw")
+    [[ -n $dir && $dir != "/" && $dir != "\\" ]] || return 0
+    if has_from "$dir"; then
+        return 0
+    fi
+    args+=("--remap-path-prefix=${dir}=/builder")
+}
+
+append_home "${HOME:-}"
+
+if [[ -n ${USERPROFILE:-} ]]; then
+    append_home "$USERPROFILE"
+    if [[ $USERPROFILE == *\\* ]]; then
+        append_home "${USERPROFILE//\\//}"
+    fi
+fi
+
+if [[ ${REGIA_REMAP_RUSTC_DRY_RUN:-} == 1 ]]; then
+    printf '%s\0' "$rustc" "${args[@]}"
+    exit 0
+fi
+
+exec "$rustc" "${args[@]}"

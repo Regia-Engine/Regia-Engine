@@ -1,0 +1,23 @@
+(
+    format: "scatter",
+    entries: [
+        (
+            version: 1,
+            file: "v1.scatter.ron",
+            origin: "git de2994381548e09cf43d973a4457ab7a7b0ab9f2:crates/ferrite_terrain/tests/fixtures/rocks.scatter.ron (pre-rename path)",
+            exercises: "The first shape: one ScatterRule per file, no v2 classes.",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "registry fixture (version 1) loaded and re-encoded by the loader at version 2",
+            exercises: "the v0.1.x to v0.7.x version: no placement_origin, so it reads as MapEdge at v3 (ADR-10530)",
+        ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "v2.ron with the version word 3 and a world-anchored placement_origin, in the v3 writer's layout (work item v08-scatter-placement-origin, ADR-10530)",
+            exercises: "the current version: a World origin with an altitude range must stay readable",
+        ),
+    ],
+)

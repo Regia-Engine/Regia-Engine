@@ -1,0 +1,11 @@
+(
+    format: "match-save",
+    entries: [
+        (
+            version: 1,
+            file: "v1.matchsave",
+            origin: "hand-written from spec 123 § 4.2 (postcard header, BLAKE3 sections, trailer), not MatchSaveWriter output; includes a PauseRecord and a kind-7 pause body (ADR-10154)",
+            exercises: "the current container: a paused save with world, seats, rules and an opaque pause section loads and rewrites byte-identically",
+        ),
+    ],
+)

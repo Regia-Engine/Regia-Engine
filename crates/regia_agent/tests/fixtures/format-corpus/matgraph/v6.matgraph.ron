@@ -1,0 +1,20 @@
+// A v6 graph (format batch 3, ADR-10496): a static switch with values per render tier
+// (KI-ED-072) and a Code node with two outputs read as `node.output` (KI-ED-075).
+(
+    format_version: 6,
+    name: "tiered_split",
+    switches: [(name: "detail", default: false, tiers: {"DesktopHigh": true, "DesktopUltra": true, "MobileLow": false})],
+    nodes: {
+        "uv": TexCoord,
+        "u": Swizzle(input: "uv", channels: "x"),
+        "split": Code(
+            inputs: [(name: "x", ty: Float, node: "u")],
+            output: Float,
+            outputs: [(name: "rough", ty: Float), (name: "tint", ty: Vec3)],
+            code: "rough = saturate(x * 0.5 + 0.25);\ntint = vec3<f32>(x, 1.0 - x, 0.5);",
+        ),
+        "flat": Vec3((0.5, 0.5, 0.5)),
+        "color": Switch(switch: "detail", on: "split.tint", off: "flat"),
+    },
+    output: (base_color: Some("color"), roughness: Some("split.rough")),
+)

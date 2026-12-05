@@ -1,0 +1,72 @@
+# Upgrade notes
+
+<!-- index: regia upgrade-project -->
+
+v0.8.1 keeps the 0.8 release line. Run `regia upgrade-project` to preview the updates to
+`hub.toml` (v4), source-lint policies (v2) and cooked models (v2). Re-cook from source to populate
+the new model node table. The patch also recognizes `.blob.ron` descriptors for opaque chunk
+entries. See [v0.8.1 host and content upgrades](../../docs/releases/v0.8.1.md#upgrade).
+
+v0.8.0 moves 20 frozen content formats one version step each and adds 12 new formats
+(`docs/releases/v0.8.0.md`, Upgrade). Every step has a migrator, so `regia upgrade-project --write`
+rewrites a v0.7.x project in one run; the step-by-step list, the formats and the cooked files to
+rebuild are in the v0.8 upgrade guide, `docs/guide/upgrade-v08.md`. `hub.toml` is
+format 3 (the v0.7.1/v0.7.2 format 2 plus the ceiling keys). The net wire is version 7: a v0.7.x
+client cannot join a v0.8 server. On Windows, a project an earlier `regia new` wrote with a
+`//?/C:/...` engine path does not build ("invalid path url"): run
+`regia upgrade-project --engine path:<engine checkout> --write` in it once. When you move a project
+onto this checkout, use `regia upgrade-project`, below.
+
+The format rules, the migrator registry and a worked field addition are
+[Changing a content format](../changing-a-content-format.md). The generated format table is
+[Formats](../reference/formats.md).
+
+## See what would change
+
+From the project directory, a dry run lists files and does not write:
+
+```console
+$ regia upgrade-project
+```
+
+Each line is a content file and its version. Current files are listed as current. Files on an
+older version are listed as needing a rewrite. The command does not modify the project.
+
+## Write the migration
+
+```console
+$ regia upgrade-project --write
+```
+
+`--write` rewrites files that are on an older version and keeps a `<file>.bak` of each original
+([`regia upgrade-project`](../reference/cli.md)). It is two-phase (ADR-8811). Every file and
+level directory is migrated first (files in memory, level directories in a staged copy). If any
+migrator fails, nothing in the project changes, no staged file and no `.bak` is left, and the
+command exits non-zero and lists every error. Only then are the new files staged next to the
+sources, the backups written, and the names swapped into place.
+
+A run that is killed during the swap can leave a staging directory whose name is a dot, the
+file name, a dot, the process id, and `.stage`. The upgrade plan and the cook do not read it
+as a second copy of the level. The next dry run lists it (`--write` would remove it). The next
+`--write` removes it and prints a note (ADR-8861).
+
+Loaders still accept an older version and migrate it in memory when the file was not rewritten.
+A newer version than the engine knows is rejected with an error that tells you to upgrade the
+engine. A release moves each frozen format at most one version step (ADR-7724). A format shape
+change needs a version bump, a migrator from the previous version, a corpus fixture of the old
+bytes, a row in this command's registry, and `cargo xtask check-formats --update`. The USDA
+file from `regia export usda` is not a content format and is not migrated.
+See [Upgrading content](../fundamentals/assets.md#upgrading-content) and
+[Content formats](../how-to/create/content-formats.md).
+
+## After a pin change
+
+`--engine SRC` moves the project's engine dependencies to `path:<dir>`, `git:<url>#<tag>`, or
+`registry:<name>[@<version>]`. `SRC` has to name this engine's version. Run the dry run, read
+the list, then `--write`. Cook again before you package.
+[Adopting features](../user-guide/adopting-features.md) is the checklist around that pin bump.
+
+## Finished check
+
+A second `regia upgrade-project` with no `--write` lists every file as current, and the project
+still builds with `regia run` or `cargo build -p <launcher>`.

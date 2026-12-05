@@ -1,0 +1,8 @@
+// An opaque blob descriptor: the cook carries `source` into the pak as it is, at `path`.
+(
+    format_version: 1,
+    source: "data/maps/m1/terrain.tpak",
+    path: "maps/m1/cooked/terrain/terrain.tpak",
+    compress: false,
+    chunk: "map_m1",
+)

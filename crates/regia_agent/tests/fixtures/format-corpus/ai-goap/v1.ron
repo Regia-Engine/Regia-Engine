@@ -1,0 +1,43 @@
+(
+    format_version: 1,
+    name: "woodcutter",
+    facts: [
+        (name: "has_axe", kind: Bool),
+        (name: "axe_available", kind: Bool),
+        (name: "wood", kind: Int),
+        (name: "has_table", kind: Bool),
+    ],
+    actions: [
+        (
+            name: "pick_up_axe",
+            cost: 1.0,
+            requires: [Is("axe_available", true)],
+            effects: [Set("has_axe", true), Set("axe_available", false)],
+            leaf: Some("game::PickUpAxe"),
+        ),
+        (
+            name: "chop",
+            cost: 2.0,
+            requires: [Is("has_axe", true)],
+            effects: [Add("wood", 2)],
+            leaf: Some("game::Chop"),
+        ),
+        (name: "gather_sticks", cost: 3.5, effects: [Add("wood", 1)]),
+        (
+            name: "craft_table",
+            cost: 1.0,
+            requires: [Int("wood", Ge, 2), Is("has_table", false)],
+            effects: [Set("has_table", true), Add("wood", -2)],
+        ),
+        (name: "burn_all", cost: 0.5, requires: [Int("wood", Gt, 0)], effects: [SetInt("wood", 0)]),
+    ],
+    goals: [
+        (name: "table", priority: 2.0, conditions: [Is("has_table", true)]),
+        (
+            name: "stockpile",
+            priority: 1.0,
+            conditions: [Int("wood", Ge, 6), Is("has_axe", true)],
+            weights: {"wood": 3.0},
+        ),
+    ],
+)

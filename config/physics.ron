@@ -1,0 +1,57 @@
+// Physics collision layers (specs/15 § 3) — the canonical example.
+//
+// Copy into your game project as `config/physics.ron` and load it at startup:
+//
+//     let file = regia_physics::LayerFile::load("config/physics.ron".as_ref())?;
+//     app.insert_resource(regia_physics::PhysicsLayers::from_file(&file)?);
+//
+// - Up to 32 named layers, each with a stable `id` (0 to 31); a collider picks one
+//   with `Collider::layer` (`CollisionLayer::new(id)`). Ids never move: removing a
+//   layer leaves a gap, so every other layer's colliders keep their layer
+//   (format version 2, ADR-10531). A file without `format_version` is version 1
+//   (`layers: ["world", ...]`) and loads with each id equal to its list index.
+// - `collides` is the collision matrix: pairs that generate contacts and events.
+//   It is symmetric — writing one direction enables both.
+// - `queries` is the query matrix: `(query layer, seen layer)` pairs. Queries
+//   "belonging to" a layer only see the layers its row allows
+//   (`PhysicsQuery::from_layer`); raycasts/overlaps without a from-layer see
+//   everything.
+(
+    format_version: 2,
+    // The id is the layer's bit and the number colliders store.
+    layers: [
+        (id: 0, name: "world"),   // static level geometry: ground, walls, stairs
+        (id: 1, name: "player"),  // the character and things that push it
+        (id: 2, name: "enemy"),   // enemy bodies
+        (id: 3, name: "debris"),  // cosmetic chunks: collide with the world, not with each other
+        (id: 4, name: "trigger"), // sensor volumes: overlap only, no contacts
+    ],
+
+    // Collision matrix (symmetric; one direction suffices).
+    collides: [
+        ("world", "world"),
+        ("world", "player"),
+        ("world", "enemy"),
+        ("world", "debris"),
+        ("player", "enemy"),
+        ("enemy", "enemy"),
+        // No rows mention "trigger": sensors generate overlap events against the
+        // pairs below only through the matrix — add pairs here to make a trigger
+        // collide with them, e.g. ("trigger", "player").
+        ("trigger", "player"),
+        // Debris does not collide with player/enemy (cosmetic, specs/15 M14) or
+        // other debris (cheap): no rows.
+    ],
+
+    // Query matrix: which layers queries "belonging to" a layer may see.
+    queries: [
+        // Player-side queries (aiming, ground checks) see the world and triggers.
+        ("player", "world"),
+        ("player", "trigger"),
+        // Enemy queries see the world and the player.
+        ("enemy", "world"),
+        ("enemy", "player"),
+        // Unaffiliated queries (editor tooling, agents) see everything: they run
+        // without a from-layer.
+    ],
+)

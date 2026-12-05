@@ -1,0 +1,17 @@
+(
+    format: "physics-layers",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "hand-written config/physics.ron in the v0.7.0 shape (layers by name, no version field; the repo example's layers)",
+            exercises: "the version 1 to 2 migrator: each layer's id is its old list index (ADR-10531)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "hand-written version 2 file with a removed layer's gap (id 2) and a layer added after it (id 5)",
+            exercises: "the current version: stable ids with a gap must stay readable",
+        ),
+    ],
+)

@@ -1,0 +1,19 @@
+(
+    format_version: 1,
+    segments: [
+        (
+            file: "match-07/01-harbor.netdemo",
+            level: "levels/harbor",
+            first_tick: 10,
+            last_tick: 1810,
+            header_crc: 439041101,
+        ),
+        (
+            file: "match-07/02-lighthouse.netdemo",
+            level: "levels/lighthouse",
+            first_tick: 1900,
+            last_tick: 5400,
+            header_crc: 1584361601,
+        ),
+    ],
+)

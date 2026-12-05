@@ -1,0 +1,11 @@
+(
+    format: "visual-log",
+    entries: [
+        (
+            version: 1,
+            file: "v1.vislog",
+            origin: "frozen copy of the fuzz-target registry fixture (regia_framework::visual_log_file::fixture_recording, ADR-10532)",
+            exercises: "the current version: two entities, a frame gap, an empty frame, an empty text, a UTF-8 text and one entity name",
+        ),
+    ],
+)

@@ -1,0 +1,17 @@
+(
+    format: "soft",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "v1 migrates to v2 (ADR-10405): plasticity stays absent on a pressure model",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "hand-written shape-matching source with a plasticity block (ADR-10405)",
+            exercises: "the current version: plasticity on a shape-matching model",
+        ),
+    ],
+)

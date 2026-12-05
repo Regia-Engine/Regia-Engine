@@ -1,0 +1,13 @@
+{
+  "row": "n150.frame.verylow",
+  "status": "ok",
+  "reason": "",
+  "demo_args": ["--demo", "content/scene", "--project-dir", "C:/work/regia/n150-verylow/project"],
+  "hitch": {
+    "seconds": 20.0,
+    "warmup_s": 5.0,
+    "frames": 840,
+    "p50_ms": 23.8,
+    "p99_ms": 25.7
+  }
+}

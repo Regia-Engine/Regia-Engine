@@ -1,0 +1,6 @@
+[project]
+name = "Lockstep Toy"
+id = "com.regiaengine.samples.lockstep_toy"
+version = "0.1.0"
+build_number = 1
+engine = "0.2"

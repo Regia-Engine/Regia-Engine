@@ -1,0 +1,4 @@
+# External decimal-token evidence must retain its bytes on every checkout, including Windows.
+*.json -text
+*.txt -text
+*.provenance text eol=lf

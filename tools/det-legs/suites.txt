@@ -1,0 +1,18 @@
+# Determinism legs: the suites every leg runs (tools/det-legs, ADR-10568).
+#
+# One suite per line, fields separated by " | ":
+#   name | where | golden dir (repo-relative, or -) | cargo test arguments | staged test targets
+#
+# where:   all    = native hosts and staged (cross-built) legs
+#          native = native cargo hosts only (x86-64 Linux, macOS, Windows): the crate is desktop-only or its
+#                   tests read the source tree
+# targets: "lib" is the crate's library unit tests; "tests" is every file in crates/<crate>/tests/*.rs;
+#          otherwise a comma list ("lib,det_layers" means the library plus that integration test).
+#
+# A new determinism golden or cross-arch pin lives in one of these suites, or gets a row here.
+detsim  | all    | crates/regia_detsim/goldens      | -p regia_detsim | lib,tests
+nav     | all    | crates/regia_nav/goldens         | -p regia_nav --features stage_b --lib --test det_layers --test det_tunnel_nav --test det_requests | lib,det_layers,det_tunnel_nav,det_requests
+navdet  | all    | crates/regia_nav_det/goldens     | -p regia_nav_det | lib,tests
+wgeom   | all    | crates/regia_world_geom/goldens  | -p regia_world_geom --features stage_b,stats,fixtures | lib,tests
+terrain | native | -                                | -p regia_asset_pipeline --test terrain_raster_cook --test terrain_tile_import --test terrain_source_cook_mapping | terrain_raster_cook,terrain_tile_import,terrain_source_cook_mapping
+netsoak | native | -                                | -p regia_net_soak --test lockstep_golden | lockstep_golden

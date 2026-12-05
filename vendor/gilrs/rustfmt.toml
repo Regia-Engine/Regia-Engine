@@ -1,0 +1,2 @@
+# Preserve upstream formatting; format Regia's added adapter explicitly before committing.
+disable_all_formatting = true

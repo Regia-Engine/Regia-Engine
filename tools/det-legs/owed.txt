@@ -1,0 +1,12 @@
+# Determinism legs (ADR-10568): the per-architecture golden lines still owed, and why.
+# One entry per line: <golden path> <target> <reason>. The xtask test
+# `every_clean_golden_has_a_line_per_arch_or_an_owed_entry` requires a line for x86_64-linux, x86_64-windows,
+# aarch64-macos and aarch64-android in every clean golden of a tools/det-legs/suites.txt suite, or an entry here.
+# The target `*` marks a reference-only golden by design. Remove an entry when its line is recorded (the test
+# fails on a stale entry). A line that differs from the reference is a determinism bug: report it, never record it.
+crates/regia_detsim/goldens/spatial_queries.detgold * reference-only by design (ADR-8875: its test checks the trace and never records another target; equal legs report unrecorded_target)
+crates/regia_nav/goldens/layered_plans.detgold aarch64-android PO-695: det_layers red on every arch (Android TESTPHONE0002L 2026-11-23: diverged at tick 0, 6df5e8c71d682230, the same bits as aarch64-macos and x86_64-windows); bless refused (bless_refused_clean_differs); record after the nav fix
+crates/regia_detsim/goldens/walker_mix.detgold x86_64-windows re-recorded 2026-11-24 on x86_64-linux and aarch64-macos (integ-v08c-recover-b, lead OK); the Windows leg was not run (the a test machine was the owner's): run tools/det-legs there, then drop this entry
+crates/regia_detsim/goldens/walker_mix.detgold aarch64-android re-recorded 2026-11-24 on x86_64-linux and aarch64-macos (integ-v08c-recover-b, lead OK); the Android leg was not run: run tools/det-legs on the test Pixel 9 Pro, then drop this entry
+crates/regia_detsim/goldens/ground_vehicle_dynamic_mix.detgold x86_64-windows new scenario (ADR-10567) recorded 2026-11-24 on x86_64-linux and aarch64-macos (integ-v08d, lead OK); the Windows leg was not run: run tools/det-legs on the Windows a test machine, then drop this entry
+crates/regia_detsim/goldens/ground_vehicle_dynamic_mix.detgold aarch64-android new scenario (ADR-10567) recorded 2026-11-24 on x86_64-linux and aarch64-macos (integ-v08d, lead OK); the Android leg was not run: run tools/det-legs on the test Pixel 9 Pro, then drop this entry

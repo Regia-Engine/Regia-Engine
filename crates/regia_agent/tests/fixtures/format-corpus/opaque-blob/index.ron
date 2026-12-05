@@ -1,0 +1,11 @@
+(
+    format: "opaque-blob",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "hand-written from the v1 OpaqueBlobDesc fields (format_version, source, path, compress, chunk)",
+            exercises: "the current version: every field set, a stored (uncompressed) entry in a named chunk",
+        ),
+    ],
+)

@@ -1,0 +1,3 @@
+Portions copied from Direct Order 27 (assets_regia/maps/switchbacks/tunnels.json.float-tokens.txt, commit c7926b79), ADR-8012.
+L4 immutable as-is P3 test fixture, ADR-8194.
+blake3 = a286288332ed2fa10de7977257c51fd11dcabda52e4ab5fe654671abceae25ce

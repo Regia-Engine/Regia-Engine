@@ -1,0 +1,28 @@
+# Lobby hub (hub.toml v2). The key file is created on first run outside any project.
+format_version = 2
+bind = "0.0.0.0"
+port = 7810
+key_path = ""
+
+[caps]
+session_cap = 1024
+lobby_cap = 256
+max_members = 64
+chat_per_sec = 4
+handle_max_bytes = 24
+idle_ms = 30000
+
+[limits]
+# One address gets per_address_per_sec, plus per_identity_per_sec for each proven player key
+# active behind it (players sharing a NAT), up to per_address_ceiling_per_sec. Each key keeps its
+# own per_identity_per_sec, so one flooding client stays throttled.
+per_address_per_sec = 30
+per_identity_per_sec = 20
+per_address_ceiling_per_sec = 1000
+# Hub connections one IPv4 address or IPv6 /64 may hold (0 = no limit).
+peers_per_address = 64
+
+[status]
+enabled = true
+bind = "127.0.0.1"
+port = 7811

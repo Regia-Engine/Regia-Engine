@@ -1,0 +1,31 @@
+// `.ui.ron` v12: the lobby widgets (ADR-10499, the definition half of ADR-10308).
+(
+    version: 12,
+    root: (
+        style: (size: (Percent(100.0), Percent(100.0))),
+        children: [
+            (
+                name: "room",
+                style: (size: (Points(640.0), Points(420.0))),
+                widget: lobby_room((
+                    teams: [(id: 1, name: "Red"), (id: 2, name: "loc:team-blue")],
+                    labels: (start: "Go", kick: "Remove", no_team: "?"),
+                )),
+            ),
+            (
+                name: "chat",
+                style: (size: (Points(640.0), Points(240.0))),
+                widget: lobby_chat((max_lines: 12, labels: (send: "Say"), manual: true)),
+            ),
+            (
+                name: "join",
+                style: (size: (Points(480.0), Points(320.0))),
+                widget: join_status((
+                    labels: (stages: (loading: "Loading the map"), retry: "Try again"),
+                    localized: true,
+                )),
+            ),
+            (name: "defaults", widget: lobby_room(())),
+        ],
+    ),
+)

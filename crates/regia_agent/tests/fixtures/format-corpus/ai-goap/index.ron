@@ -1,0 +1,11 @@
+(
+    format: "ai-goap",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "handwritten for format version 1; the ai.goap fuzz fixture reads this file",
+            exercises: "the current version: both fact kinds, Is and Int conditions, Set, SetInt and Add effects, a negative delta, leaves, two goals with priorities and a weight",
+        ),
+    ],
+)

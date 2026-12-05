@@ -1,0 +1,3 @@
+# Vendored upstream source (naga 30.0.1 with the Regia patch in REGIA-PATCHES.md, ADR-10117):
+# `cargo fmt --all` reaches it as a path dependency, so keep upstream formatting byte for byte.
+disable_all_formatting = true

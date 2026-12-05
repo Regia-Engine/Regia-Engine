@@ -1,0 +1,11 @@
+(
+    format: "dsp-graph",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "handwritten for format version 1; the dsp_graph_ron fuzz fixture reads this file",
+            exercises: "the current version: all six modulator kinds (constant, lfo with and without a phase, random, bus_meter with and without follower times, patch_param, game_param), all four live targets, a three-point curve, two modulations summing on one target, a disabled modulation, tick_hz, and every layout field (nodes, notes, the free view, per-patch positions)",
+        ),
+    ],
+)

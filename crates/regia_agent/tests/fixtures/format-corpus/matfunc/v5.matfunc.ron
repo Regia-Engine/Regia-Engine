@@ -1,0 +1,17 @@
+// A v5 function (format batch 3, ADR-10496): a Code node with two outputs inside the function,
+// each a function output read as `node.output`.
+(
+    format_version: 5,
+    name: "split_wave",
+    inputs: [(name: "t", ty: Float)],
+    nodes: {
+        "t": Input("t"),
+        "wave": Code(
+            inputs: [(name: "v", ty: Float, node: "t")],
+            output: Float,
+            outputs: [(name: "s", ty: Float), (name: "c", ty: Float)],
+            code: "s = sin(v);\nc = cos(v);",
+        ),
+    },
+    outputs: {"sin": "wave.s", "cos": "wave.c"},
+)

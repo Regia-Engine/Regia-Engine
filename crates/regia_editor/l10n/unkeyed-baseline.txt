@@ -1,0 +1,2 @@
+# Un-keyed literal sites per top-level module (docs/specs/126-editor-localization.md § 13).
+# Only goes down: REGIA_L10N_RATCHET_UPDATE=1 cargo test -p regia_editor --test l10n_ratchet

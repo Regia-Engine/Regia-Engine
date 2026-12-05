@@ -1,0 +1,6 @@
+# Commands the user onboarding files (dist/public-root/, dist/public-skills/, book/start/assistant-setup.md,
+# book/agents/onboarding.md) name before they exist in `regia_cli` (ADR-10135, ADR-10230).
+# One command path per line: `setup` covers every `regia setup ...`; `setup connect` only that one.
+# `cargo xtask onboarding-lint` fails when a listed command exists: remove it as it lands.
+# Empty: the files name only commands this version has. `regia setup` and `regia licence` exist since the v0.8
+# onboarding merge (ADR-10811); `regia setup connect` and `regia setup uninstall` do not, so the files do not name them.

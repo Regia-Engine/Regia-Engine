@@ -1,0 +1,43 @@
+# GitHub-hosted ubuntu runners ship the Android SDK and NDK (ANDROID_NDK_LATEST_HOME); the self-hosted
+# runners (the build server-Projects selfhost-ci) do not. There this installs JDK 17, the SDK command-line tools,
+# platform-tools and one NDK into the runner's tool cache, which persists per repo and machine, so they
+# download once. Where an NDK is already present it does nothing. It exports what the jobs read:
+# ANDROID_HOME, ANDROID_SDK_ROOT, ANDROID_NDK_LATEST_HOME, and sdkmanager and platform-tools on PATH.
+name: Android SDK and NDK
+description: Install the Android SDK and NDK when the runner does not have them (self-hosted runners)
+inputs:
+  ndk:
+    description: NDK version for sdkmanager ("ndk;<version>"); r27+ is required (AGENTS.md)
+    default: "28.0.13004108"
+runs:
+  using: composite
+  steps:
+    - id: have
+      shell: bash
+      run: |
+        if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          echo "Android NDK already on this runner: $ANDROID_NDK_LATEST_HOME"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_SDK_ROOT=$RUNNER_TOOL_CACHE/android-sdk" >> "$GITHUB_ENV"
+        fi
+    - if: steps.have.outputs.present != 'true'
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "17"
+    - if: steps.have.outputs.present != 'true'
+      uses: android-actions/setup-android@v3
+      with:
+        packages: platform-tools ndk;${{ inputs.ndk }}
+        log-accepted-android-sdk-licenses: "false"
+    - if: steps.have.outputs.present != 'true'
+      shell: bash
+      env:
+        NDK_VERSION: ${{ inputs.ndk }}
+      run: |
+        ndk="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+        test -d "$ndk"
+        echo "ANDROID_NDK_LATEST_HOME=$ndk" >> "$GITHUB_ENV"
+        echo "Android NDK: $ndk"

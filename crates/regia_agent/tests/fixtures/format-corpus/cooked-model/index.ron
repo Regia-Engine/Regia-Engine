@@ -1,0 +1,17 @@
+(
+    format: "cooked-model",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "git 5711b2fdb0af554d4e014fc7ad3b33aa28311b34:crates/regia_asset/tests/fixtures/legacy-brand/v0129-cook/d27d3521-2af4-4c9c-ec4e-ebcf0df94d65.fckd (a real v0.1.29 cook): its 46-byte payload, cooked header cut",
+            exercises: "One part with a mesh, a material and its node name; no node table and no node index.",
+        ),
+        (
+            version: 2,
+            file: "v2.bin",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+    ],
+)

@@ -1,0 +1,1194 @@
+{
+  "adapter": "AMD Custom GPU 0932 (RADV VANGOGH)",
+  "cap_fps": 40.0,
+  "duration_s": 300.0,
+  "frames": {
+    "avg_fps": 40.0,
+    "frames": 11955,
+    "low_1pct_fps": 34.4,
+    "max_ms": 125.69,
+    "mean_ms": 25.03,
+    "missed_deadline_pct": 0.52,
+    "over_50ms_pct": 0.04,
+    "p50_ms": 24.99,
+    "p95_ms": 27.26,
+    "p99_ms": 29.09
+  },
+  "gpu": {
+    "frame_max_ms": 13.83,
+    "frame_mean_ms": 10.34,
+    "passes": {
+      "atmosphere": {
+        "max_ms": 0.01,
+        "mean_ms": 0.0
+      },
+      "clouds": {
+        "max_ms": 0.01,
+        "mean_ms": 0.0
+      },
+      "clusters": {
+        "max_ms": 0.03,
+        "mean_ms": 0.01
+      },
+      "contact shadows": {
+        "max_ms": 0.9,
+        "mean_ms": 0.8
+      },
+      "cull": {
+        "max_ms": 0.04,
+        "mean_ms": 0.02
+      },
+      "fog": {
+        "max_ms": 0.01,
+        "mean_ms": 0.0
+      },
+      "forward": {
+        "max_ms": 4.35,
+        "mean_ms": 3.45
+      },
+      "gi probes": {
+        "max_ms": 0.07,
+        "mean_ms": 0.03
+      },
+      "post": {
+        "max_ms": 4.69,
+        "mean_ms": 2.71
+      },
+      "prepass": {
+        "max_ms": 0.37,
+        "mean_ms": 0.07
+      },
+      "shadows": {
+        "max_ms": 2.39,
+        "mean_ms": 1.04
+      },
+      "ssao": {
+        "max_ms": 0.83,
+        "mean_ms": 0.71
+      },
+      "ssgi": {
+        "max_ms": 0.11,
+        "mean_ms": 0.01
+      },
+      "ssr": {
+        "max_ms": 0.18,
+        "mean_ms": 0.01
+      },
+      "taau": {
+        "max_ms": 1.7,
+        "mean_ms": 1.47
+      }
+    },
+    "timestamps": true
+  },
+  "note": "quit timings are in summary.json (exit.ms and the per-step times)",
+  "profile": "Deck",
+  "schema": 1,
+  "screenshots": [
+    "deck_0_003pct.png",
+    "deck_1_030pct.png",
+    "deck_2_060pct.png",
+    "deck_3_095pct.png"
+  ],
+  "sensors": {
+    "peak_temp_c": 53.0,
+    "period_s": 5,
+    "samples": [
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2057.114990234375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.190000057220459,
+        "t_s": 0.8,
+        "temps_c": {
+          "acpitz/temp1": 44.0,
+          "amdgpu/edge": 43.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.7869873046875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.132999897003174,
+        "t_s": 5.8,
+        "temps_c": {
+          "acpitz/temp1": 45.0,
+          "amdgpu/edge": 44.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2296.60107421875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.133999824523926,
+        "t_s": 10.8,
+        "temps_c": {
+          "acpitz/temp1": 45.0,
+          "amdgpu/edge": 44.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1698.4239501953125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.1539998054504395,
+        "t_s": 15.8,
+        "temps_c": {
+          "acpitz/temp1": 46.0,
+          "amdgpu/edge": 45.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2036.928955078125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.171000003814697,
+        "t_s": 20.9,
+        "temps_c": {
+          "acpitz/temp1": 46.0,
+          "amdgpu/edge": 45.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1756.5899658203125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.144999980926514,
+        "t_s": 25.9,
+        "temps_c": {
+          "acpitz/temp1": 47.0,
+          "amdgpu/edge": 46.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1616.5360107421875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.210000038146973,
+        "t_s": 30.9,
+        "temps_c": {
+          "acpitz/temp1": 47.0,
+          "amdgpu/edge": 46.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1648.5340576171875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.15500020980835,
+        "t_s": 35.9,
+        "temps_c": {
+          "acpitz/temp1": 47.0,
+          "amdgpu/edge": 47.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1635.364013671875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.184000015258789,
+        "t_s": 40.9,
+        "temps_c": {
+          "acpitz/temp1": 48.0,
+          "amdgpu/edge": 48.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2333.074951171875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.164000034332275,
+        "t_s": 45.9,
+        "temps_c": {
+          "acpitz/temp1": 48.0,
+          "amdgpu/edge": 47.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1625.2900390625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.168000221252441,
+        "t_s": 50.9,
+        "temps_c": {
+          "acpitz/temp1": 48.0,
+          "amdgpu/edge": 47.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.85205078125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.172999858856201,
+        "t_s": 55.9,
+        "temps_c": {
+          "acpitz/temp1": 48.0,
+          "amdgpu/edge": 48.0,
+          "ath11k_hwmon/temp1": 49.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.3599853515625,
+        "gpu_busy_pct": 51.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.163000106811523,
+        "t_s": 60.9,
+        "temps_c": {
+          "acpitz/temp1": 49.0,
+          "amdgpu/edge": 47.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.166999816894531,
+        "t_s": 66.0,
+        "temps_c": {
+          "acpitz/temp1": 49.0,
+          "amdgpu/edge": 48.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2424.714111328125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 5.011000156402588,
+        "t_s": 71.0,
+        "temps_c": {
+          "acpitz/temp1": 49.0,
+          "amdgpu/edge": 48.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1671.6929931640625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.197000026702881,
+        "t_s": 76.0,
+        "temps_c": {
+          "acpitz/temp1": 49.0,
+          "amdgpu/edge": 48.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1676.280029296875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.190000057220459,
+        "t_s": 81.0,
+        "temps_c": {
+          "acpitz/temp1": 49.0,
+          "amdgpu/edge": 48.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2416.64208984375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.179999828338623,
+        "t_s": 86.0,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2424.87109375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.164999961853027,
+        "t_s": 91.0,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2424.48388671875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.177000045776367,
+        "t_s": 96.0,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2426.5390625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.177000045776367,
+        "t_s": 101.1,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1698.7459716796875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.140999794006348,
+        "t_s": 106.1,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 50.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 33.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1679.2259521484375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.177999973297119,
+        "t_s": 111.1,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.178999900817871,
+        "t_s": 116.1,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 42.849998474121094,
+          "nvme/Sensor 1": 37.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1718.81103515625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.163000106811523,
+        "t_s": 121.1,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2058.20703125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.139999866485596,
+        "t_s": 126.1,
+        "temps_c": {
+          "acpitz/temp1": 50.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2277.8330078125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.14300012588501,
+        "t_s": 131.1,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.1199951171875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.1529998779296875,
+        "t_s": 136.2,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 33.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.186999797821045,
+        "t_s": 141.2,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1670.6800537109375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.185999870300293,
+        "t_s": 146.2,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.189000129699707,
+        "t_s": 151.2,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 49.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1807.7449951171875,
+        "gpu_busy_pct": 44.0,
+        "gpu_mhz": 1040.0,
+        "gpu_power_w": 4.2220001220703125,
+        "t_s": 156.2,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1731.1810302734375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.177999973297119,
+        "t_s": 161.2,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1711.3199462890625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.179999828338623,
+        "t_s": 166.3,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.906005859375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.165999889373779,
+        "t_s": 171.3,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1594.781982421875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.166999816894531,
+        "t_s": 176.3,
+        "temps_c": {
+          "acpitz/temp1": 51.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.7960205078125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 2.2130000591278076,
+        "t_s": 181.3,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2028.052001953125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 2.2149999141693115,
+        "t_s": 186.3,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 34.849998474121094,
+          "nvme/Sensor 1": 34.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 2.250999927520752,
+        "t_s": 191.3,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1670.780029296875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 5.048999786376953,
+        "t_s": 196.3,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1674.45703125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.0279998779296875,
+        "t_s": 201.3,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.6669921875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.021999835968018,
+        "t_s": 206.4,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1896.866943359375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.058000087738037,
+        "t_s": 211.4,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 51.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1628.1090087890625,
+        "gpu_busy_pct": 5.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.091000080108643,
+        "t_s": 216.4,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2404.568115234375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.059999942779541,
+        "t_s": 221.4,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1697.446044921875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.078999996185303,
+        "t_s": 226.4,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 50.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2388.56396484375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.181000232696533,
+        "t_s": 231.4,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1683.0260009765625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 5.0,
+        "t_s": 236.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.822998046875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.118000030517578,
+        "t_s": 241.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1694.7249755859375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.131999969482422,
+        "t_s": 246.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2356.947998046875,
+        "gpu_busy_pct": 100.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.179999828338623,
+        "t_s": 251.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.1020002365112305,
+        "t_s": 256.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1699.905029296875,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.131999969482422,
+        "t_s": 261.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1702.5689697265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.140999794006348,
+        "t_s": 266.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1618.9759521484375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.127999782562256,
+        "t_s": 271.5,
+        "temps_c": {
+          "acpitz/temp1": 52.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 2144.739990234375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.236000061035156,
+        "t_s": 276.5,
+        "temps_c": {
+          "acpitz/temp1": 53.0,
+          "amdgpu/edge": 52.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 35.849998474121094,
+          "nvme/Sensor 1": 35.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1616.3409423828125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.179999828338623,
+        "t_s": 281.5,
+        "temps_c": {
+          "acpitz/temp1": 53.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 37.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1847.85595703125,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.164000034332275,
+        "t_s": 286.5,
+        "temps_c": {
+          "acpitz/temp1": 53.0,
+          "amdgpu/edge": 52.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1700.02197265625,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.142000198364258,
+        "t_s": 291.6,
+        "temps_c": {
+          "acpitz/temp1": 53.0,
+          "amdgpu/edge": 51.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 37.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      },
+      {
+        "battery_pct": 49.0,
+        "battery_status": "Charging",
+        "battery_w": null,
+        "cpu_mhz": 1665.8909912109375,
+        "gpu_busy_pct": 0.0,
+        "gpu_mhz": 200.0,
+        "gpu_power_w": 4.14300012588501,
+        "t_s": 296.6,
+        "temps_c": {
+          "acpitz/temp1": 53.0,
+          "amdgpu/edge": 52.0,
+          "ath11k_hwmon/temp1": 52.0,
+          "nvme/Composite": 36.849998474121094,
+          "nvme/Sensor 1": 36.849998474121094,
+          "steamdeck_hwmon/Battery Temp": 31.0
+        }
+      }
+    ]
+  },
+  "system": {
+    "cpu": "AMD Custom APU 0932",
+    "game_mode": false,
+    "gamescope_fps_limit": null,
+    "kernel": "6.16.12-valve24.5-1-neptune-616-gb2f7cfe85e45",
+    "os": "SteamOS",
+    "os_build": "20260716.1",
+    "session": "wayland",
+    "steam_deck_env": null
+  },
+  "tool": "vfx_lab --deck-check",
+  "window": [
+    1278,
+    721
+  ]
+}

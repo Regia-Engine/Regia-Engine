@@ -1,0 +1,17 @@
+(
+    format: "terrain-overview",
+    entries: [
+        (
+            version: 1,
+            file: "v1.json",
+            origin: "handwritten version 1 overview descriptor with an extra top-level key (ADR-10404)",
+            exercises: "version 1 migrates to 2: the extra key is dropped and descriptor_digest is stamped",
+        ),
+        (
+            version: 2,
+            file: "v2.json",
+            origin: "handwritten current overview descriptor (overview_descriptor 2, ADR-10404) with a BLAKE3 descriptor_digest of the other fields",
+            exercises: "the current version: a strict read accepts it, and an extra top-level key is refused",
+        ),
+    ],
+)

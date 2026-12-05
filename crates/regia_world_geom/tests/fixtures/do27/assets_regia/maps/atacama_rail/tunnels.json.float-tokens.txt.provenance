@@ -1,0 +1,3 @@
+Portions copied from Direct Order 27 (assets_regia/maps/atacama_rail/tunnels.json.float-tokens.txt, commit c7926b79), ADR-8012.
+L4 immutable as-is P3 test fixture, ADR-8194.
+blake3 = 07ac4e9c394a7ef81610db8373ead17697d37fd150ec8cd3855c78fa2bbe6001

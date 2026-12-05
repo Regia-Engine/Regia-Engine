@@ -1,0 +1,673 @@
+{
+ "format": "do27-tunnels/1",
+ "coordinates": "sim metres: x east, y up, z north",
+ "map_id": "atacama_rail",
+ "version": 1,
+ "sample_step_m": 5.0,
+ "round2_kinds": [
+  "chamber",
+  "bench_portal",
+  "pilot_gallery",
+  "ladder_raise"
+ ],
+ "gameplay_rules": {
+  "radar_blocked": true,
+  "surface_radar_range_m": 150.0,
+  "tunnel_metre_cost": 0.75,
+  "flank_wave_tunnel_cost": 0.2,
+  "no_pads_underground": true,
+  "no_scrap_within_m_of_opening": 43.0
+ },
+ "passages": [
+  {
+   "id": "drift",
+   "kind": "gallery",
+   "width_m": 22.0,
+   "ceiling_m": 12.0,
+   "points": [
+    [
+     -300.0,
+     45.0,
+     345.0
+    ],
+    [
+     -190.0,
+     45.0,
+     368.0
+    ],
+    [
+     -90.0,
+     45.0,
+     382.0
+    ],
+    [
+     0.0,
+     45.0,
+     388.0
+    ],
+    [
+     90.0,
+     45.0,
+     382.0
+    ],
+    [
+     190.0,
+     45.0,
+     368.0
+    ],
+    [
+     300.0,
+     45.0,
+     345.0
+    ]
+   ],
+   "notes": "607 m hull drift at bench-3 level, rock over lid >= 15.8 m"
+  },
+  {
+   "id": "hall",
+   "kind": "gallery",
+   "width_m": 40.0,
+   "ceiling_m": 14.0,
+   "points": [
+    [
+     0.0,
+     45.0,
+     360.0
+    ],
+    [
+     0.0,
+     45.0,
+     390.0
+    ],
+    [
+     0.0,
+     45.0,
+     420.0
+    ]
+   ],
+   "round2_kind": "chamber",
+   "notes": "Cooperative camp hall (0,360)-(0,420), rock 12.4 m"
+  },
+  {
+   "id": "adit_w",
+   "kind": "ramp",
+   "width_m": 20.0,
+   "ceiling_m": 12.0,
+   "points": [
+    [
+     -300.0,
+     45.0,
+     345.0
+    ],
+    [
+     -340.0,
+     45.0,
+     338.0
+    ],
+    [
+     -375.0,
+     60.0,
+     332.0
+    ],
+    [
+     -405.0,
+     82.8,
+     325.0
+    ]
+   ],
+   "notes": "grade 0.49; upper 24 m open cut; mouth faces the bases"
+  },
+  {
+   "id": "adit_e",
+   "kind": "ramp",
+   "width_m": 20.0,
+   "ceiling_m": 12.0,
+   "points": [
+    [
+     300.0,
+     45.0,
+     345.0
+    ],
+    [
+     340.0,
+     45.0,
+     338.0
+    ],
+    [
+     375.0,
+     60.0,
+     332.0
+    ],
+    [
+     405.0,
+     82.8,
+     325.0
+    ]
+   ],
+   "notes": "mirror of adit_w"
+  },
+  {
+   "id": "glory_w",
+   "kind": "ramp",
+   "width_m": 20.0,
+   "ceiling_m": 12.0,
+   "points": [
+    [
+     -190.0,
+     45.0,
+     368.0
+    ],
+    [
+     -190.0,
+     45.0,
+     389.0
+    ],
+    [
+     -190.0,
+     58.0,
+     420.0
+    ],
+    [
+     -190.0,
+     73.6,
+     455.0
+    ]
+   ],
+   "notes": "grade 0.44; open sky over last 27 m rubble ramp"
+  },
+  {
+   "id": "glory_e",
+   "kind": "ramp",
+   "width_m": 20.0,
+   "ceiling_m": 12.0,
+   "points": [
+    [
+     190.0,
+     45.0,
+     368.0
+    ],
+    [
+     190.0,
+     45.0,
+     389.0
+    ],
+    [
+     190.0,
+     58.0,
+     420.0
+    ],
+    [
+     190.0,
+     73.6,
+     455.0
+    ]
+   ],
+   "notes": "mirror of glory_w"
+  },
+  {
+   "id": "xcut_w",
+   "kind": "gallery",
+   "width_m": 20.0,
+   "ceiling_m": 10.0,
+   "points": [
+    [
+     -90.0,
+     45.0,
+     382.0
+    ],
+    [
+     -90.0,
+     45.0,
+     280.0
+    ],
+    [
+     -90.0,
+     45.0,
+     182.0
+    ]
+   ],
+   "notes": "level: floor y 45 = bench 3, rock 5.0 m under bench 4"
+  },
+  {
+   "id": "xcut_e",
+   "kind": "gallery",
+   "width_m": 20.0,
+   "ceiling_m": 10.0,
+   "points": [
+    [
+     90.0,
+     45.0,
+     382.0
+    ],
+    [
+     90.0,
+     45.0,
+     280.0
+    ],
+    [
+     90.0,
+     45.0,
+     182.0
+    ]
+   ],
+   "notes": "mirror of xcut_w"
+  },
+  {
+   "id": "raise_array",
+   "kind": "gallery",
+   "width_m": 5.0,
+   "ceiling_m": 4.0,
+   "points": [
+    [
+     0.0,
+     45.0,
+     420.0
+    ],
+    [
+     0.0,
+     80.0,
+     470.0
+    ],
+    [
+     0.0,
+     110.0,
+     520.0
+    ],
+    [
+     0.0,
+     137.6,
+     572.0
+    ]
+   ],
+   "round2_kind": "pilot_gallery",
+   "pilot_only": true,
+   "notes": "stairs at 0.66 grade to the summit outstation ruins"
+  },
+  {
+   "id": "ore_gallery",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     0.0,
+     0.0,
+     -38.0
+    ],
+    [
+     0.0,
+     30.0,
+     -160.0
+    ],
+    [
+     0.0,
+     60.0,
+     -300.0
+    ],
+    [
+     0.0,
+     78.7,
+     -405.0
+    ]
+   ],
+   "round2_kind": "pilot_gallery",
+   "pilot_only": true,
+   "notes": "grade 0.24; last 23 m open cut in the yard"
+  },
+  {
+   "id": "ladder_w0",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     -380.64925975136225,
+     0.0,
+     177.4996648930915
+    ],
+    [
+     -380.64925975136225,
+     15.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_w1",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     -380.64925975136225,
+     15.0,
+     177.4996648930915
+    ],
+    [
+     -380.64925975136225,
+     30.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_w2",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     -380.64925975136225,
+     30.0,
+     177.4996648930915
+    ],
+    [
+     -380.64925975136225,
+     45.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_w3",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     -380.64925975136225,
+     45.0,
+     177.4996648930915
+    ],
+    [
+     -380.64925975136225,
+     60.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_w4",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     -380.64925975136225,
+     60.0,
+     177.4996648930915
+    ],
+    [
+     -380.64925975136225,
+     75.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_e0",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     380.64925975136225,
+     0.0,
+     177.4996648930915
+    ],
+    [
+     380.64925975136225,
+     15.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_e1",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     380.64925975136225,
+     15.0,
+     177.4996648930915
+    ],
+    [
+     380.64925975136225,
+     30.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_e2",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     380.64925975136225,
+     30.0,
+     177.4996648930915
+    ],
+    [
+     380.64925975136225,
+     45.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_e3",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     380.64925975136225,
+     45.0,
+     177.4996648930915
+    ],
+    [
+     380.64925975136225,
+     60.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  },
+  {
+   "id": "ladder_e4",
+   "kind": "gallery",
+   "width_m": 4.0,
+   "ceiling_m": 3.5,
+   "points": [
+    [
+     380.64925975136225,
+     60.0,
+     177.4996648930915
+    ],
+    [
+     380.64925975136225,
+     75.0,
+     177.4996648930915
+    ]
+   ],
+   "round2_kind": "ladder_raise",
+   "pilot_only": true,
+   "notes": "pilot-only vertical link between bench levels"
+  }
+ ],
+ "openings": [
+  {
+   "id": "adit_w",
+   "kind": "mine_adit",
+   "ramp": "adit_w",
+   "top": [
+    -405.0,
+    82.8,
+    325.0
+   ]
+  },
+  {
+   "id": "adit_e",
+   "kind": "mine_adit",
+   "ramp": "adit_e",
+   "top": [
+    405.0,
+    82.8,
+    325.0
+   ]
+  },
+  {
+   "id": "glory_w",
+   "kind": "glory_rubble",
+   "ramp": "glory_w",
+   "top": [
+    -190.0,
+    73.6,
+    455.0
+   ]
+  },
+  {
+   "id": "glory_e",
+   "kind": "glory_rubble",
+   "ramp": "glory_e",
+   "top": [
+    190.0,
+    73.6,
+    455.0
+   ]
+  },
+  {
+   "id": "bench_portal_w",
+   "kind": "bench_portal",
+   "ramp": "xcut_w",
+   "top": [
+    -90.0,
+    45.0,
+    182.0
+   ]
+  },
+  {
+   "id": "bench_portal_e",
+   "kind": "bench_portal",
+   "ramp": "xcut_e",
+   "top": [
+    90.0,
+    45.0,
+    182.0
+   ]
+  },
+  {
+   "id": "raise_head",
+   "kind": "raise_headframe",
+   "ramp": "raise_array",
+   "top": [
+    0.0,
+    137.6,
+    572.0
+   ]
+  },
+  {
+   "id": "ore_chute",
+   "kind": "ore_chute",
+   "ramp": "ore_gallery",
+   "top": [
+    0.0,
+    78.7,
+    -405.0
+   ]
+  }
+ ],
+ "junctions": [
+  {
+   "id": "hall_sw",
+   "at": [
+    -90.0,
+    45.0,
+    382.0
+   ],
+   "passages": [
+    "drift",
+    "xcut_w"
+   ]
+  },
+  {
+   "id": "hall_se",
+   "at": [
+    90.0,
+    45.0,
+    382.0
+   ],
+   "passages": [
+    "drift",
+    "xcut_e"
+   ]
+  },
+  {
+   "id": "hall",
+   "at": [
+    0.0,
+    45.0,
+    390.0
+   ],
+   "passages": [
+    "drift",
+    "hall",
+    "raise_array"
+   ]
+  },
+  {
+   "id": "glory_jw",
+   "at": [
+    -190.0,
+    45.0,
+    368.0
+   ],
+   "passages": [
+    "drift",
+    "glory_w"
+   ]
+  },
+  {
+   "id": "glory_je",
+   "at": [
+    190.0,
+    45.0,
+    368.0
+   ],
+   "passages": [
+    "drift",
+    "glory_e"
+   ]
+  }
+ ]
+}

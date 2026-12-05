@@ -1,0 +1,59 @@
+[package]
+name = "regia_audio"
+description = "kira integration: buses, spatial audio, streaming, effects."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+regia_core = { workspace = true }
+regia_ecs = { workspace = true }
+regia_app = { workspace = true }
+regia_asset = { workspace = true }
+regia_scene = { workspace = true }
+regia_platform = { workspace = true }
+regia_input = { workspace = true }
+# kira's default codecs and its cpal backend. `cpal-realtime` is added below for every target but
+# Windows, where the stream thread's MMCSS registration is regia_audio's own (ADR-12393).
+kira = { workspace = true, features = ["cpal", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+# The bounded whole-file decoder (ADR-4922): the same symphonia kira decodes with.
+symphonia = { workspace = true }
+rustfft = { workspace = true }
+cpal = { workspace = true }
+serde = { workspace = true }
+ron = { workspace = true }
+thiserror = { workspace = true }
+crossbeam-channel = { workspace = true }
+tracing = { workspace = true }
+# Sound over cooked world geometry (W-25, ADR-8416): the portal graph, the segment test and the section
+# reverb presets of a loaded `<map>.meshlayers` (`stage_b` is the native query API).
+regia_world_geom = { workspace = true, features = ["stage_b"] }
+
+# kira's other default features, unchanged off Windows (ADR-12393). cpal's `realtime` there boosts
+# its stream threads through `audio_thread_priority`.
+[target.'cfg(not(windows))'.dependencies]
+kira = { workspace = true, features = ["cpal-realtime", "cpal-realtime-dbus"] }
+
+# Windows only: the stream thread's MMCSS registration, kept in a thread-local guard and reverted
+# when cpal ends the thread (ADR-12393); `SetThreadPriority` when MMCSS refuses.
+[target.'cfg(windows)'.dependencies]
+audio_thread_priority = { workspace = true }
+windows-sys = { workspace = true }
+
+# iOS only: the AVAudioSession category and interruptions (spec 140 § 6.4, ADR-10925).
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = { workspace = true }
+objc2-avf-audio = { workspace = true }
+objc2-foundation = { workspace = true }
+
+[dev-dependencies]
+# The portal-sound acceptance tests cook DO27's Switchbacks layout fixture.
+regia_world_geom = { workspace = true, features = ["stage_b", "fixtures"] }
+# The hot-reload test drives the dev source watcher.
+regia_asset = { workspace = true, features = ["dev-assets"] }
+regia_test_utils = { workspace = true }

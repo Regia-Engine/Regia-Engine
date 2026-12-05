@@ -1,0 +1,788 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The polygon-modeling document's saved form (`.model.ron`, format `modeling-document` v1; spec 127
+//! § 4, § 5.9 and § 6; ADR-10315 and ADR-10789).
+//!
+//! The editor's open modeling document (`ModelingDocument`, spec 127 § 6) holds an
+//! [`EditMesh`] plus session state (connectivity cache, selection, dirty flag, revision). This
+//! module is the part of it that is written to disk: the mesh, where it came from (its seed
+//! provenance) and the `.glb` it last exported to. Selection, undo history and construction
+//! history are never saved (spec 127 § 4 and § 12).
+//!
+//! The format is frozen like every content format (`docs/specs/12-assets.md` § 4a):
+//! [`ModelingDocumentFile::from_ron`] peeks `format_version` before the typed parse, refuses a
+//! newer or older version and refuses unknown fields (naming them); the canonical writer
+//! [`ModelingDocumentFile::to_ron`] round-trips every `f32` bit. A shape change is a version bump
+//! with a migrator in [`migrate_modeling_document_ron`].
+//!
+//! The § 5.9 seeds that need no editor live here too: [`seed_primitive`] (the `regia_gen`
+//! primitives, each under [`MAX_SEED_TRIANGLES`]) and [`seed_from_gltf`] (an imported glTF's
+//! triangles with one material slot per glTF material; skinned and morph-target meshes are
+//! refused with [`codes::SKINNED_REFUSED`]). The "from blockout" seed runs the editor's brush bake
+//! and belongs to the editor document.
+//!
+//! ```
+//! use regia_asset_pipeline::modeling_document::{ModelingDocumentFile, PrimitiveShape, seed_primitive};
+//!
+//! let doc = seed_primitive(PrimitiveShape::Box, [1.0, 2.0, 1.0])?;
+//! let text = doc.to_ron()?;
+//! assert_eq!(ModelingDocumentFile::from_ron(&text)?, doc);
+//! # Ok::<(), regia_asset_pipeline::modeling_document::ModelingDocumentError>(())
+//! ```
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+
+use regia_core::math::{Mat4, Vec3};
+use regia_gen::edit::{EditMesh, MAX_MATERIAL};
+use regia_gen::{AnnulusOptions, CylinderOptions, Frame, GenError, MAX_VERTICES, SweepRect, TubeOptions};
+use serde::{Deserialize, Serialize};
+
+/// The format's name in `check-formats`, `format-hashes.ron` and `regia upgrade-project`.
+pub const MODELING_DOCUMENT_FORMAT: &str = "modeling-document";
+
+/// The version this build writes and reads.
+pub const MODELING_DOCUMENT_FORMAT_VERSION: u32 = 1;
+
+/// The file suffix of a saved modeling document.
+pub const MODELING_DOCUMENT_SUFFIX: &str = ".model.ron";
+
+/// The largest text [`ModelingDocumentFile::from_ron`] reads (256 MiB; a document at the kernel's
+/// 4 M-vertex limit is larger and is refused with [`codes::LIMIT_REACHED`]).
+pub const MAX_MODELING_DOCUMENT_TEXT_BYTES: usize = 256 << 20;
+
+/// Every primitive seed has fewer triangles than this (spec 127 § 5.9).
+pub const MAX_SEED_TRIANGLES: usize = 4096;
+
+/// The longest seed name (blockout group, asset) or export path, in bytes; a longer one is
+/// [`codes::INVALID_INPUT`].
+pub const MAX_MODELING_NAME_BYTES: usize = 1024;
+
+/// Error codes (lowercase ASCII, digits and `_`; the editor's agent surface reports them as they
+/// are).
+pub mod codes {
+    /// The file's `format_version` is newer than this build reads.
+    pub const NEWER_FORMAT: &str = "model_newer_format";
+    /// The text did not read: RON syntax, a missing or unknown field, a wrong type, or a version
+    /// that was never written.
+    pub const PARSE_FAILED: &str = "model_parse_failed";
+    /// The document read but breaks a rule: an index out of range, a slot above 255, a non-finite
+    /// value, a bad seed or export path (spec 127 § 11 `model_invalid_input`).
+    pub const INVALID_INPUT: &str = "model_invalid_input";
+    /// A size limit: vertices, triangles, text bytes, a material slot above 255 in a seed asset
+    /// (spec 127 § 11 `model_limit_reached`).
+    pub const LIMIT_REACHED: &str = "model_limit_reached";
+    /// A seed asset is skinned or has morph targets (spec 127 § 5.9 `model_skinned_refused`).
+    pub const SKINNED_REFUSED: &str = "model_skinned_refused";
+}
+
+/// A saved modeling document (`.model.ron`, `modeling-document` v1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelingDocumentFile {
+    /// [`MODELING_DOCUMENT_FORMAT_VERSION`].
+    pub format_version: u32,
+    /// Where the document came from (spec 127 § 5.9).
+    pub seed: ModelSeed,
+    /// The project-relative `.glb` the document last exported to (`assets/…`), which autosave may
+    /// rewrite (spec 127 § 6); `None` before the first explicit export.
+    pub export: Option<String>,
+    /// The mesh.
+    pub mesh: ModelMesh,
+}
+
+/// The saved mesh: the fields of [`EditMesh`], frozen here so a kernel change cannot change the
+/// saved bytes without a version bump (the conversions name every field).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelMesh {
+    /// Vertex positions in object space, metres.
+    pub positions: Vec<[f32; 3]>,
+    /// UV0 per vertex; empty when the document has no UVs.
+    pub uvs: Vec<[f32; 2]>,
+    /// Triangles as index triples, counter-clockwise seen from outside.
+    pub triangles: Vec<[u32; 3]>,
+    /// Material slot per triangle (`0..=255`).
+    pub materials: Vec<u32>,
+}
+
+impl From<EditMesh> for ModelMesh {
+    fn from(mesh: EditMesh) -> Self {
+        let EditMesh {
+            positions,
+            uvs,
+            triangles,
+            materials,
+        } = mesh;
+        Self {
+            positions,
+            uvs,
+            triangles,
+            materials,
+        }
+    }
+}
+
+impl From<ModelMesh> for EditMesh {
+    fn from(mesh: ModelMesh) -> Self {
+        let ModelMesh {
+            positions,
+            uvs,
+            triangles,
+            materials,
+        } = mesh;
+        Self {
+            positions,
+            uvs,
+            triangles,
+            materials,
+        }
+    }
+}
+
+/// Where a document came from (spec 127 § 5.9). Provenance only: the mesh is the document; a seed
+/// is never re-run on load.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ModelSeed {
+    /// No seed: an empty document.
+    Empty,
+    /// A `regia_gen` primitive ([`seed_primitive`]).
+    Primitive {
+        /// Which primitive.
+        shape: PrimitiveShape,
+        /// Its full extents along X, Y and Z, metres (each finite and `> 0`).
+        size: [f32; 3],
+    },
+    /// The editor's brush blockout bake of one group (ADR-7809).
+    Blockout {
+        /// The blockout group's name.
+        group: String,
+    },
+    /// An imported glTF asset ([`seed_from_gltf`]).
+    Asset {
+        /// The asset's project path or id.
+        asset: String,
+    },
+}
+
+/// The primitive seeds of spec 127 § 5.9.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrimitiveShape {
+    /// A box (`regia_gen::rounded_box` with radius 0, one quad per face).
+    Box,
+    /// A box with rounded edges (radius a quarter of the smallest half extent, 8 quads per face
+    /// edge).
+    RoundedBox,
+    /// A closed cylinder along Z (32 sides, both caps).
+    Cylinder,
+    /// A flat ring in the XY plane (inner radius half the outer, 32 sides).
+    Annulus,
+    /// An open tube along Z (16 sides, 8 steps).
+    Tube,
+    /// A rounded rectangle swept along Z (4 segments per corner, 8 steps).
+    SweepRoundedRect,
+}
+
+impl PrimitiveShape {
+    /// Every shape, in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::Box,
+        Self::RoundedBox,
+        Self::Cylinder,
+        Self::Annulus,
+        Self::Tube,
+        Self::SweepRoundedRect,
+    ];
+
+    /// The snake-case name the editor's `seed` parameter uses (`box`, `rounded_box`, …).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Box => "box",
+            Self::RoundedBox => "rounded_box",
+            Self::Cylinder => "cylinder",
+            Self::Annulus => "annulus",
+            Self::Tube => "tube",
+            Self::SweepRoundedRect => "sweep_rounded_rect",
+        }
+    }
+
+    /// The shape named `name` ([`PrimitiveShape::name`]).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
+/// Why a document did not read, write, validate or seed.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum ModelingDocumentError {
+    /// The text is larger than [`MAX_MODELING_DOCUMENT_TEXT_BYTES`].
+    #[error("modeling-document text is {bytes} bytes, more than the {max}-byte cap")]
+    TextTooLarge {
+        /// The text's size.
+        bytes: usize,
+        /// The cap.
+        max: usize,
+    },
+    /// `format_version` is newer than this build reads.
+    #[error(
+        "modeling-document format_version {found} is newer than this build reads (version {supported}): upgrade the engine"
+    )]
+    NewerFormat {
+        /// The file's version.
+        found: u32,
+        /// [`MODELING_DOCUMENT_FORMAT_VERSION`].
+        supported: u32,
+    },
+    /// `format_version` is below version 1 (never written).
+    #[error(
+        "modeling-document format_version {found} is not a version this build reads (version {supported})"
+    )]
+    UnsupportedVersion {
+        /// The file's version.
+        found: u32,
+        /// [`MODELING_DOCUMENT_FORMAT_VERSION`].
+        supported: u32,
+    },
+    /// A field the format does not have. The error names it.
+    #[error("modeling-document field `{field}` is unknown{}", in_context(.context))]
+    UnknownField {
+        /// The unknown field's name.
+        field: String,
+        /// The struct or variant it appeared in, when the reader knows it.
+        context: Option<String>,
+        /// The reader's full message.
+        detail: String,
+    },
+    /// Any other reader failure: RON syntax, a missing field, a wrong type.
+    #[error("modeling-document parse failed: {0}")]
+    Parse(String),
+    /// The document read but breaks a rule; `code` is [`codes::INVALID_INPUT`] or
+    /// [`codes::LIMIT_REACHED`].
+    #[error("modeling-document is invalid: {message}")]
+    Invalid {
+        /// [`codes::INVALID_INPUT`] or [`codes::LIMIT_REACHED`].
+        code: &'static str,
+        /// What is wrong.
+        message: String,
+    },
+    /// A seed asset is skinned or has morph targets: an edited skinned mesh cannot round-trip
+    /// (spec 127 § 5.9).
+    #[error("model seed refused: {0}")]
+    SkinnedRefused(String),
+    /// The writer failed.
+    #[error("modeling-document write failed: {0}")]
+    Write(String),
+}
+
+fn in_context(context: &Option<String>) -> String {
+    context
+        .as_ref()
+        .map_or_else(String::new, |c| format!(" in `{c}`"))
+}
+
+impl ModelingDocumentError {
+    /// The error's code (one of [`codes`]).
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NewerFormat { .. } => codes::NEWER_FORMAT,
+            Self::TextTooLarge { .. } => codes::LIMIT_REACHED,
+            Self::Invalid { code, .. } => code,
+            Self::SkinnedRefused(_) => codes::SKINNED_REFUSED,
+            Self::UnsupportedVersion { .. } | Self::UnknownField { .. } | Self::Parse(_) | Self::Write(_) => {
+                codes::PARSE_FAILED
+            }
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid {
+            code: codes::INVALID_INPUT,
+            message: message.into(),
+        }
+    }
+
+    fn limit(message: impl Into<String>) -> Self {
+        Self::Invalid {
+            code: codes::LIMIT_REACHED,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<GenError> for ModelingDocumentError {
+    fn from(err: GenError) -> Self {
+        match err {
+            GenError::TooLarge { .. } => Self::limit(err.to_string()),
+            other => Self::invalid(other.to_string()),
+        }
+    }
+}
+
+/// `Ok` at the current version; the newer or unsupported error otherwise.
+fn version_check(found: u32) -> Result<(), ModelingDocumentError> {
+    match found.cmp(&MODELING_DOCUMENT_FORMAT_VERSION) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Greater => Err(ModelingDocumentError::NewerFormat {
+            found,
+            supported: MODELING_DOCUMENT_FORMAT_VERSION,
+        }),
+        std::cmp::Ordering::Less => Err(ModelingDocumentError::UnsupportedVersion {
+            found,
+            supported: MODELING_DOCUMENT_FORMAT_VERSION,
+        }),
+    }
+}
+
+fn parse_error(err: &ron::error::SpannedError) -> ModelingDocumentError {
+    let detail = err.to_string();
+    match &err.code {
+        ron::Error::NoSuchStructField { found, outer, .. } => ModelingDocumentError::UnknownField {
+            field: found.clone(),
+            context: outer.clone(),
+            detail,
+        },
+        _ => ModelingDocumentError::Parse(detail),
+    }
+}
+
+fn check_name(what: &str, value: &str) -> Result<(), ModelingDocumentError> {
+    if value.trim().is_empty() {
+        return Err(ModelingDocumentError::invalid(format!("{what} is blank")));
+    }
+    if value.len() > MAX_MODELING_NAME_BYTES {
+        // A name rule, not a size limit: docs/formats/model-ron.md puts an over-long name on
+        // `model_invalid_input` with the blank and control-character names.
+        return Err(ModelingDocumentError::invalid(format!(
+            "{what} is {} bytes, more than {MAX_MODELING_NAME_BYTES}",
+            value.len()
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ModelingDocumentError::invalid(format!(
+            "{what} has a control character"
+        )));
+    }
+    Ok(())
+}
+
+/// An export path stays a project-relative `.glb` under `assets/` (spec 127 § 10).
+fn check_export(path: &str) -> Result<(), ModelingDocumentError> {
+    check_name("export", path)?;
+    let inside = path.starts_with("assets/")
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !inside {
+        return Err(ModelingDocumentError::invalid(format!(
+            "export `{path}` is not a relative path inside `assets/`"
+        )));
+    }
+    if !path.ends_with(".glb") {
+        return Err(ModelingDocumentError::invalid(format!(
+            "export `{path}` is not a `.glb` file"
+        )));
+    }
+    Ok(())
+}
+
+fn check_size(size: [f32; 3]) -> Result<(), ModelingDocumentError> {
+    if size.iter().all(|v| v.is_finite() && *v > 0.0) {
+        Ok(())
+    } else {
+        Err(ModelingDocumentError::invalid(format!(
+            "seed size {size:?} must be finite and > 0 on every axis"
+        )))
+    }
+}
+
+impl ModelingDocumentFile {
+    /// A document at the current version.
+    #[must_use]
+    pub fn new(seed: ModelSeed, export: Option<String>, mesh: EditMesh) -> Self {
+        Self {
+            format_version: MODELING_DOCUMENT_FORMAT_VERSION,
+            seed,
+            export,
+            mesh: mesh.into(),
+        }
+    }
+
+    /// The mesh as the kernel's document ([`regia_gen::edit`] operations take it).
+    #[must_use]
+    pub fn edit_mesh(&self) -> EditMesh {
+        self.mesh.clone().into()
+    }
+
+    /// Checks the rules: the version, the kernel's document rules ([`EditMesh::validate`]: limits,
+    /// lengths, index range, slots `0..=255`, finite values), the seed (a finite positive size, a
+    /// non-blank group or asset) and the export path.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelingDocumentError::NewerFormat`], [`ModelingDocumentError::UnsupportedVersion`] or
+    /// [`ModelingDocumentError::Invalid`].
+    pub fn validate(&self) -> Result<(), ModelingDocumentError> {
+        version_check(self.format_version)?;
+        match &self.seed {
+            ModelSeed::Empty => {}
+            ModelSeed::Primitive { size, .. } => check_size(*size)?,
+            ModelSeed::Blockout { group } => check_name("blockout group", group)?,
+            ModelSeed::Asset { asset } => check_name("asset", asset)?,
+        }
+        if let Some(path) = &self.export {
+            check_export(path)?;
+        }
+        self.edit_mesh().validate()?;
+        Ok(())
+    }
+
+    /// Reads and validates `text`. The version is peeked first (ADR-8553): a newer or older
+    /// version is refused whatever the rest of the text holds. Unknown fields are refused, and the
+    /// error names the field.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelingDocumentError::TextTooLarge`], [`ModelingDocumentError::NewerFormat`],
+    /// [`ModelingDocumentError::UnsupportedVersion`], [`ModelingDocumentError::UnknownField`],
+    /// [`ModelingDocumentError::Parse`] or [`ModelingDocumentError::Invalid`].
+    pub fn from_ron(text: &str) -> Result<Self, ModelingDocumentError> {
+        let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::from_ron").entered();
+        if text.len() > MAX_MODELING_DOCUMENT_TEXT_BYTES {
+            return Err(ModelingDocumentError::TextTooLarge {
+                bytes: text.len(),
+                max: MAX_MODELING_DOCUMENT_TEXT_BYTES,
+            });
+        }
+        // A peek that fails (not a map, no version) falls through to the typed parse, whose error
+        // is the precise one.
+        if let Ok(found) = regia_core::version::peek_ron_version(text) {
+            version_check(found)?;
+        }
+        let doc: Self = ron::from_str(text).map_err(|e| parse_error(&e))?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    /// The canonical text (pretty RON, LF line ends). [`ModelingDocumentFile::from_ron`] of it
+    /// returns an equal document to the bit, and writing that again gives the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelingDocumentError::Write`] when the serializer fails.
+    pub fn to_ron(&self) -> Result<String, ModelingDocumentError> {
+        let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::to_ron").entered();
+        ron::ser::to_string_pretty(self, regia_core::ron_pretty())
+            .map_err(|e| ModelingDocumentError::Write(e.to_string()))
+    }
+}
+
+impl fmt::Display for PrimitiveShape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The `modeling-document` migrator: a file at [`MODELING_DOCUMENT_FORMAT_VERSION`] that reads is
+/// returned unchanged; any other version is refused. Future versions chain their rewrites here
+/// (`docs/specs/12` § 4a).
+///
+/// # Errors
+///
+/// The errors of [`ModelingDocumentFile::from_ron`].
+pub fn migrate_modeling_document_ron(text: &str) -> Result<String, ModelingDocumentError> {
+    ModelingDocumentFile::from_ron(text)?;
+    Ok(text.to_owned())
+}
+
+/// The versions [`migrate_modeling_document_ron`] rewrites from (none: v1 is the first).
+#[must_use]
+pub fn modeling_document_migration_sources() -> Vec<u32> {
+    Vec::new()
+}
+
+/// Serde field-list fingerprint of `modeling-document` (hashed by `cargo xtask check-formats`):
+/// the fields of both structs, the seed variants and their payload shapes, the primitive names and
+/// the element types of the mesh arrays.
+#[must_use]
+pub fn modeling_document_schema_fingerprint() -> String {
+    use regia_core::schema::{
+        join_field_lists, serde_field_names, serde_variant_names, serde_variant_shapes,
+    };
+    join_field_lists(&[
+        serde_field_names::<ModelingDocumentFile>(),
+        serde_field_names::<ModelMesh>(),
+        serde_variant_names::<ModelSeed>(),
+        serde_variant_shapes::<ModelSeed>(),
+        serde_variant_names::<PrimitiveShape>(),
+        vec![
+            "positions:[f32;3]".to_owned(),
+            "uvs:[f32;2]".to_owned(),
+            "triangles:[u32;3]".to_owned(),
+            "materials:u32".to_owned(),
+            "size:[f32;3]".to_owned(),
+            "export:Option<String>".to_owned(),
+        ],
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Seeds (spec 127 § 5.9).
+
+/// A document seeded from a `regia_gen` primitive whose full extents are `size` (centered on the
+/// origin), under [`MAX_SEED_TRIANGLES`]. The mesh has one material slot (0) and the primitive's
+/// UVs.
+///
+/// # Errors
+///
+/// [`codes::INVALID_INPUT`] for a size that is not finite and `> 0` on every axis (or a size the
+/// primitive refuses), [`codes::LIMIT_REACHED`] if a seed would pass the triangle cap.
+pub fn seed_primitive(
+    shape: PrimitiveShape,
+    size: [f32; 3],
+) -> Result<ModelingDocumentFile, ModelingDocumentError> {
+    let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::seed_primitive").entered();
+    check_size(size)?;
+    let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+    let radius_xy = half[0].min(half[1]);
+    let ends = [[0.0, 0.0, -half[2]], [0.0, 0.0, half[2]]];
+    let mesh = match shape {
+        PrimitiveShape::Box => regia_gen::rounded_box(&Frame::xyz(), half, 0.0, 1, 1.0)?,
+        PrimitiveShape::RoundedBox => {
+            let radius = 0.25 * half[0].min(half[1]).min(half[2]);
+            regia_gen::rounded_box(&Frame::xyz(), half, radius, 8, 1.0)?
+        }
+        PrimitiveShape::Cylinder => {
+            let frame = Frame {
+                origin: [0.0, 0.0, -half[2]],
+                ..Frame::xyz()
+            };
+            regia_gen::cylinder(
+                &frame,
+                &CylinderOptions {
+                    radius: radius_xy,
+                    length: size[2],
+                    sides: 32,
+                    cap: true,
+                    bottom_cap: true,
+                    ..CylinderOptions::default()
+                },
+            )?
+        }
+        PrimitiveShape::Annulus => regia_gen::annulus(
+            &Frame::xyz(),
+            &AnnulusOptions {
+                inner: radius_xy * 0.5,
+                outer: radius_xy,
+                sides: 32,
+                tile: 1.0,
+            },
+        )?,
+        PrimitiveShape::Tube => regia_gen::tube(
+            &ends,
+            &TubeOptions {
+                radius: radius_xy,
+                sides: 16,
+                steps_per_segment: 8,
+                tile: 1.0,
+            },
+        )?,
+        PrimitiveShape::SweepRoundedRect => regia_gen::sweep_rounded_rect(
+            &ends,
+            &SweepRect {
+                half: [half[0], half[1]],
+                corner: 0.25 * radius_xy,
+                shift: 0.0,
+                out: [0.0, 1.0, 0.0],
+                corner_segments: 4,
+                steps: 8,
+                tile: 1.0,
+            },
+        )?,
+    };
+    let mesh = EditMesh::from_cpu_mesh(&mesh, 0)?;
+    if mesh.triangles.len() >= MAX_SEED_TRIANGLES {
+        return Err(ModelingDocumentError::limit(format!(
+            "the {shape} seed has {} triangles, not under {MAX_SEED_TRIANGLES}",
+            mesh.triangles.len()
+        )));
+    }
+    Ok(ModelingDocumentFile::new(
+        ModelSeed::Primitive { shape, size },
+        None,
+        mesh,
+    ))
+}
+
+/// A document seeded from the glTF or GLB file at `source` (spec 127 § 5.9 "from asset"), recorded
+/// as [`ModelSeed::Asset`] with `asset`.
+///
+/// Every triangle primitive of the default scene (or the first scene; every root node when the
+/// file has no scene) is read with its node's world transform baked in (winding flipped under a
+/// mirroring transform), in node order then primitive order. A triangle's material slot is its
+/// primitive's glTF material index (0 when the primitive has none). UV0 is kept when any primitive
+/// has it (zeros on the others). Normals, tangents and colors are dropped (normals are derived,
+/// spec 127 § 4). The file is opened with the importer's checks (a hostile file is an error, not
+/// a panic).
+///
+/// # Errors
+///
+/// [`codes::SKINNED_REFUSED`] when a mesh node has a skin or a primitive has `JOINTS_n`,
+/// `WEIGHTS_n` or morph targets; [`codes::LIMIT_REACHED`] above the vertex or triangle limit or for
+/// a material index above 255; [`codes::INVALID_INPUT`] when the file does not open, a primitive
+/// is not a triangle list or has no positions, or the result breaks a document rule.
+pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile, ModelingDocumentError> {
+    let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::seed_from_gltf").entered();
+    check_name("asset", asset)?;
+    let (document, buffers) = crate::gltf_import::open_gltf_checked(source)
+        .map_err(|e| ModelingDocumentError::invalid(format!("{}: {e}", source.display())))?;
+    let roots: Vec<gltf::Node<'_>> = match document.default_scene().or_else(|| document.scenes().next()) {
+        Some(scene) => scene.nodes().collect(),
+        None => {
+            let children: BTreeSet<usize> = document
+                .nodes()
+                .flat_map(|n| n.children().map(|c| c.index()))
+                .collect();
+            document
+                .nodes()
+                .filter(|n| !children.contains(&n.index()))
+                .collect()
+        }
+    };
+    // Pre-order walk in node order, each node once.
+    let mut order: Vec<(gltf::Node<'_>, Mat4)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<(gltf::Node<'_>, Mat4)> =
+        roots.into_iter().rev().map(|n| (n, Mat4::IDENTITY)).collect();
+    while let Some((node, parent)) = stack.pop() {
+        if !seen.insert(node.index()) {
+            continue;
+        }
+        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        let children: Vec<gltf::Node<'_>> = node.children().collect();
+        stack.extend(children.into_iter().rev().map(|c| (c, world)));
+        order.push((node, world));
+    }
+
+    let mut mesh = EditMesh::default();
+    // Each primitive's vertex count and its UV0, when it has one.
+    let mut uv_parts: Vec<(usize, Option<Vec<[f32; 2]>>)> = Vec::new();
+    for (node, world) in &order {
+        let Some(gmesh) = node.mesh() else {
+            continue;
+        };
+        let label = node
+            .name()
+            .map_or_else(|| format!("node {}", node.index()), str::to_owned);
+        if node.skin().is_some() {
+            return Err(ModelingDocumentError::SkinnedRefused(format!(
+                "{label} is skinned; an edited skinned mesh cannot round-trip"
+            )));
+        }
+        let mirrored = world.determinant() < 0.0;
+        for primitive in gmesh.primitives() {
+            let skinned = primitive.attributes().any(|(semantic, _)| {
+                matches!(semantic, gltf::Semantic::Joints(_) | gltf::Semantic::Weights(_))
+            });
+            if skinned {
+                return Err(ModelingDocumentError::SkinnedRefused(format!(
+                    "{label} has joint weights; an edited skinned mesh cannot round-trip"
+                )));
+            }
+            if primitive.morph_targets().next().is_some() {
+                return Err(ModelingDocumentError::SkinnedRefused(format!(
+                    "{label} has morph targets; an edited morphing mesh cannot round-trip"
+                )));
+            }
+            if primitive.mode() != gltf::mesh::Mode::Triangles {
+                return Err(ModelingDocumentError::invalid(format!(
+                    "{label}: a primitive is not a triangle list"
+                )));
+            }
+            let slot = match primitive.material().index() {
+                None => 0,
+                Some(index) => u32::try_from(index)
+                    .ok()
+                    .filter(|&s| s <= MAX_MATERIAL)
+                    .ok_or_else(|| {
+                        ModelingDocumentError::limit(format!(
+                            "{label}: material {index} is above slot {MAX_MATERIAL}"
+                        ))
+                    })?,
+            };
+            let reader = primitive.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
+            let positions: Vec<[f32; 3]> = reader
+                .read_positions()
+                .ok_or_else(|| {
+                    ModelingDocumentError::invalid(format!("{label}: a primitive has no positions"))
+                })?
+                .collect();
+            let base = mesh.positions.len();
+            let count = positions.len();
+            if base.saturating_add(count) > MAX_VERTICES {
+                return Err(ModelingDocumentError::limit(format!(
+                    "the asset has more than {MAX_VERTICES} vertices"
+                )));
+            }
+            mesh.positions.extend(
+                positions
+                    .into_iter()
+                    .map(|p| world.transform_point3(Vec3::from_array(p)).to_array()),
+            );
+            uv_parts.push((
+                count,
+                reader
+                    .read_tex_coords(0)
+                    .map(|uv| uv.into_f32().take(count).collect()),
+            ));
+            let local: Vec<u32> = match reader.read_indices() {
+                Some(i) => i.into_u32().collect(),
+                None => (0..count as u32).collect(),
+            };
+            if !local.len().is_multiple_of(3) {
+                return Err(ModelingDocumentError::invalid(format!(
+                    "{label}: the index count is not a multiple of 3"
+                )));
+            }
+            if mesh.triangles.len().saturating_add(local.len() / 3) > 2 * MAX_VERTICES {
+                return Err(ModelingDocumentError::limit(format!(
+                    "the asset has more than {} triangles",
+                    2 * MAX_VERTICES
+                )));
+            }
+            for tri in local.as_chunks::<3>().0 {
+                if tri.iter().any(|&i| i as usize >= count) {
+                    return Err(ModelingDocumentError::invalid(format!(
+                        "{label}: an index is out of range"
+                    )));
+                }
+                let [a, b, c] = tri.map(|i| (base + i as usize) as u32);
+                mesh.triangles.push(if mirrored { [a, c, b] } else { [a, b, c] });
+                mesh.materials.push(slot);
+            }
+        }
+    }
+    // UV0 is kept when any primitive has it; a primitive without it (or with a short accessor)
+    // gets zeros, so `uvs` stays one per position.
+    if uv_parts.iter().any(|(_, uvs)| uvs.is_some()) {
+        mesh.uvs.reserve(mesh.positions.len());
+        for (count, uvs) in &uv_parts {
+            match uvs {
+                Some(uvs) if uvs.len() == *count => mesh.uvs.extend_from_slice(uvs),
+                _ => mesh.uvs.extend(std::iter::repeat_n([0.0, 0.0], *count)),
+            }
+        }
+    }
+    mesh.validate()?;
+    Ok(ModelingDocumentFile::new(
+        ModelSeed::Asset {
+            asset: asset.to_owned(),
+        },
+        None,
+        mesh,
+    ))
+}

@@ -1,0 +1,21 @@
+(
+    format_version: 2,
+    layers: [
+        (id: 0, name: "world"),
+        (id: 1, name: "player"),
+        (id: 3, name: "debris"),
+        (id: 4, name: "trigger"),
+        (id: 5, name: "fx"),
+    ],
+    collides: [
+        ("world", "world"),
+        ("world", "player"),
+        ("world", "debris"),
+        ("player", "trigger"),
+        ("world", "fx"),
+    ],
+    queries: [
+        ("player", "world"),
+        ("player", "trigger"),
+    ],
+)

@@ -1,0 +1,23 @@
+(
+    format: "netdemo",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "registry fixture (version unknown) loaded and re-encoded by the loader at version 1",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+        (
+            version: 2,
+            file: "v2.bin",
+            origin: "frozen copy of the registry fixture regia_net::recorder::format::fixture_netdemo at version 2 (ADR-10748), checked equal by regia_net tests/netdemo_own_view.rs",
+            exercises: "the current version: a compressed tick chunk",
+        ),
+        (
+            version: 2,
+            file: "v2-own.bin",
+            origin: "frozen copy of regia_net::recorder::format::fixture_netdemo_own (ADR-10868), checked equal by regia_net tests/netdemo_own_view.rs",
+            exercises: "view kind 2 (own): a frame delivered after its chunk's tick",
+        ),
+    ],
+)
