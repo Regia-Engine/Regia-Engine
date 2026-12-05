@@ -14,11 +14,11 @@ runs on your own machine; Regia needs no account and sends nothing anywhere on i
 
 | Platform | Download | Notes |
 |---|---|---|
-| Linux x86_64 | `regia-v0.8.1-linux-x86_64.tar.gz` | glibc 2.31 or newer; Vulkan |
 | Windows x86_64 | `regia-v0.8.1-windows-x64.zip` | DX12 or Vulkan; no runtime to install |
-| macOS Apple silicon | `regia-v0.8.1-macos-arm64.dmg` | ad-hoc signed, not notarized yet (right-click > Open the first time) |
+| Linux x86_64 | coming with v0.9 | [build from source](#install-by-hand) for now |
+| macOS Apple silicon | coming with v0.9 | [build from source](#install-by-hand) for now |
 
-Each archive holds the `regia` command-line tool and the editor. Check the files against `SHA256SUMS` on the release
+The archive holds the `regia` command-line tool and the editor. Check the file against `SHA256SUMS` on the release
 page. Prefer building from source? See [Install by hand](#install-by-hand).
 
 ## What you get
