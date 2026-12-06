@@ -218,7 +218,12 @@ fn hot_fixture_removes_a_field_renames_a_system_and_survives_twenty_reloads() {
 #[test]
 fn hot_fixture_reload_rebuilds_game_scripts() {
     let fixture = workspace_root().join("samples/hot_fixture/src/lib.rs");
-    let source = std::fs::read_to_string(&fixture).expect("read fixture");
+    // Another test's run edits the fixture in place and its guard truncates and rewrites it on drop,
+    // both under the lock: reading outside it can see a half-written file.
+    let source = {
+        let _turn = FIXTURE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::fs::read_to_string(&fixture).expect("read fixture")
+    };
     let blocks = marked_blocks(&source, "// spinner-begin", "// spinner-end");
     assert_eq!(blocks.len(), 3, "the fixture marks Spinner in three places");
     let mut script = String::new();

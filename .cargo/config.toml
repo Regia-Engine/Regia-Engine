@@ -111,3 +111,10 @@ CXXFLAGS_x86_64_pc_windows_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 CXXFLAGS_wasm32_unknown_unknown = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
 # MSVC: cl does not contract under `/fp:precise` (astcenc sets it); only the define is undone.
 CXXFLAGS_x86_64_pc_windows_msvc = "/UASTCENC_NO_INVARIANCE"
+# NVIDIA's Linux driver keeps one per-user shader disk cache (~/.cache/nvidia/GLCache) with a 1 GB default cap. Over
+# the cap it cleans the cache on every pipeline it stores, and a test binary that compiles thousands of pipelines runs
+# several times slower than with no cache at all (ADR-13503). Processes cargo starts (tests, `cargo run`) get a cache
+# of their own under this workspace's `target/` instead, which the driver never cleans. The driver does not create a
+# missing cache directory (it falls back to the per-user cache), so regia_render creates it before the driver loads.
+__GL_SHADER_DISK_CACHE_PATH = { value = "target/nvidia-shader-cache", relative = true }
+__GL_SHADER_DISK_CACHE_SKIP_CLEANUP = "1"

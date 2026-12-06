@@ -328,6 +328,7 @@ fn require_adapter(error: RenderError) -> RenderError {
 fn new_instance(descriptor: wgpu::InstanceDescriptor, vendor_hooks: bool) -> wgpu::Instance {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::DEVICE);
     INSTANCE_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ensure_driver_shader_cache_dir();
     let _guard = loader_list_lock();
     let vulkan = descriptor.backends.contains(wgpu::Backends::VULKAN);
     // KI-PL-016 (ADR-10244): a faulted driver blocks these calls with no deadline; say so.
@@ -343,6 +344,42 @@ fn new_instance(descriptor: wgpu::InstanceDescriptor, vendor_hooks: bool) -> wgp
         pin_vulkan_drivers(&instance);
     }
     instance
+}
+
+/// The NVIDIA Linux driver's variable naming the directory of its shader disk cache. The driver
+/// writes its `GLCache` tree inside that directory; when the directory is missing it uses the
+/// per-user cache instead and does not create the directory.
+const NVIDIA_SHADER_CACHE_PATH_ENV: &str = "__GL_SHADER_DISK_CACHE_PATH";
+
+/// Creates the directory [`NVIDIA_SHADER_CACHE_PATH_ENV`] names when it is set and missing, before
+/// the driver loads (ADR-13503).
+///
+/// The workspace's `.cargo/config.toml` points the variable at a directory under `target/`, so a
+/// test or `cargo run` process stores its compiled shaders in a cache of its own. That keeps it
+/// out of the per-user cache, which the driver cleans on every store once that cache is over its
+/// size cap. A new tree has no such directory yet.
+fn ensure_driver_shader_cache_dir() {
+    if cfg!(target_os = "linux") {
+        create_driver_shader_cache_dir(std::env::var_os(NVIDIA_SHADER_CACHE_PATH_ENV).as_deref());
+    }
+}
+
+/// Creates `dir` (the value of [`NVIDIA_SHADER_CACHE_PATH_ENV`]) when it is set, not empty and
+/// missing; returns the directory when it exists afterwards. A failure is only logged: the driver
+/// then uses the per-user cache, as it would without the variable.
+fn create_driver_shader_cache_dir(dir: Option<&std::ffi::OsStr>) -> Option<&std::path::Path> {
+    let dir = std::path::Path::new(dir.filter(|dir| !dir.is_empty())?);
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => Some(dir),
+        Err(err) => {
+            tracing::warn!(
+                target: "regia_render",
+                "the NVIDIA shader cache directory {} could not be created: {err}",
+                dir.display()
+            );
+            None
+        }
+    }
 }
 
 /// A new instance for `descriptor`, through the vendor upscalers' hooks when `vendor_hooks` is set.
@@ -1807,6 +1844,53 @@ mod tests {
         assert!(!adapter_required(Some(OsStr::new("0"))));
         assert!(adapter_required(Some(OsStr::new("1"))));
         assert!(adapter_required(Some(OsStr::new("yes"))));
+    }
+
+    /// ADR-13503: a process cargo starts gets the workspace's own NVIDIA shader cache from
+    /// `.cargo/config.toml`, so test binaries never share the per-user cache the driver cleans on
+    /// every store once it is over its size cap. A binary run outside cargo has nothing to check,
+    /// and only the Linux driver reads the variables.
+    #[test]
+    fn processes_cargo_starts_get_their_own_driver_shader_cache() {
+        if !cfg!(target_os = "linux") || std::env::var_os("CARGO_MANIFEST_DIR").is_none() {
+            return;
+        }
+        let dir = std::env::var_os(NVIDIA_SHADER_CACHE_PATH_ENV).unwrap_or_default();
+        assert!(
+            !dir.is_empty(),
+            "{NVIDIA_SHADER_CACHE_PATH_ENV} is not set for a process cargo started"
+        );
+        assert_eq!(
+            std::env::var_os("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP").as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "a private shader cache must also skip the driver's cleanup"
+        );
+    }
+
+    /// ADR-13503: the driver uses the per-user cache when the named directory is missing, so the
+    /// engine creates it, nested and repeatedly; unset or empty names nothing to create.
+    #[test]
+    fn the_driver_shader_cache_dir_is_created_when_named() {
+        use std::ffi::OsStr;
+        assert_eq!(create_driver_shader_cache_dir(None), None);
+        assert_eq!(create_driver_shader_cache_dir(Some(OsStr::new(""))), None);
+        let root = std::env::temp_dir().join(format!("regia-nv-shader-cache-{}", std::process::id()));
+        let dir = root.join("a").join("b");
+        let _ = std::fs::remove_dir_all(&root);
+        for _ in 0..2 {
+            assert_eq!(
+                create_driver_shader_cache_dir(Some(dir.as_os_str())),
+                Some(dir.as_path())
+            );
+            assert!(dir.is_dir());
+        }
+        let file = root.join("file");
+        std::fs::write(&file, b"").expect("a file under the new temp dir is writable");
+        assert_eq!(
+            create_driver_shader_cache_dir(Some(file.join("c").as_os_str())),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ADR-7531: the unit tests keep their devices on every hardware adapter (NVIDIA, Intel, AMD,

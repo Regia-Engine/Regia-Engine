@@ -5,7 +5,7 @@ members = ["crates/*", "xtask", "samples/*", "samples/*/android"]
 exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs"]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MPL-2.0"

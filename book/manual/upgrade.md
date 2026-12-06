@@ -2,6 +2,9 @@
 
 <!-- index: regia upgrade-project -->
 
+v0.8.2 keeps the 0.8 release line and changes no content format: no project changes are needed. See
+[v0.8.2](../../docs/releases/v0.8.2.md#upgrade).
+
 v0.8.1 keeps the 0.8 release line. Run `regia upgrade-project` to preview the updates to
 `hub.toml` (v4), source-lint policies (v2) and cooked models (v2). Re-cook from source to populate
 the new model node table. The patch also recognizes `.blob.ron` descriptors for opaque chunk

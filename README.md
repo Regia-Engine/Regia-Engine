@@ -6,15 +6,15 @@ networking, and you ship them to Linux, Windows, Android and the Steam Deck. Peo
 capabilities: the editor and every game can be driven through Regia's agent protocol and its MCP server. Everything
 runs on your own machine; Regia needs no account and sends nothing anywhere on its own.
 
-**Current release: v0.8.1 (pre-release).** Download it from
-[GitHub Releases](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.8.1) or
+**Current release: v0.8.2 (pre-release).** Download it from
+[GitHub Releases](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.8.2) or
 [regiaengine.com](https://regiaengine.com). Website: https://regiaengine.com
 
 ## Download
 
 | Platform | Download | Notes |
 |---|---|---|
-| Windows x86_64 | `regia-v0.8.1-windows-x64.zip` | DX12 or Vulkan; no runtime to install |
+| Windows x86_64 | `regia-v0.8.1-windows-x64.zip` from [v0.8.1](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.8.1) | DX12 or Vulkan; no runtime to install. v0.8.2 has no new binaries |
 | Linux x86_64 | coming with v0.9 | [build from source](#install-by-hand) for now |
 | macOS Apple silicon | coming with v0.9 | [build from source](#install-by-hand) for now |
 
@@ -73,14 +73,14 @@ What happens, what the assistant will and will not do, privacy and uninstalling:
 | macOS Apple silicon (Metal) | yes | yes |
 | iPhone and iPad (Metal) | no | yes, for testing, built on a Mac |
 
-**Known issues in v0.8.1:** macOS builds are ad-hoc signed and not notarized. iOS is a test target; App Store shipping
-comes later. Full list: [release notes](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.8.1).
+**Known issues in v0.8.2:** macOS builds are ad-hoc signed and not notarized. iOS is a test target; App Store shipping
+comes later. Full list: [release notes](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.8.2).
 
 ## Status and what is next
 
 Regia is pre-1.0: formats that are frozen come with migrators (`regia upgrade-project`), and every release lists its
-known issues. v0.8.1 fixes listen-server rate control and input and command delivery on thin links, keeps live network
-updates moving during join and resume, and cuts editor idle allocations. Next is v0.9: a broad pass over the editor
+known issues. v0.8.2 fixes slow renderer tests on NVIDIA Linux hosts and a race in the editor hot-reload tests;
+v0.8.1 fixed listen-server rate control and input and command delivery on thin links. Next is v0.9: a broad pass over the editor
 interface.
 
 ## Documentation
