@@ -21,28 +21,17 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Scope informational `unmaintained` notices to direct workspace dependencies (cargo-deny's default);
+# vulnerabilities and yanked crates remain denied across the entire transitive graph (ADR-13670).
+unmaintained = "workspace"
 # Each ignore names the crate, how it reaches Regia Engine and when it is reviewed. Vulnerabilities are never
 # ignored without an ADR.
 ignore = [
-    # paste (unmaintained, no successor release): proc-macro only, via egui_dock (editor) and
-    # pulp -> exr -> image (importers). No runtime code. Review on each GPU/UI group bump.
-    { id = "RUSTSEC-2024-0436", reason = "transitive proc-macro via egui_dock and exr; no maintained release; reviewed on GPU/UI group bumps" },
-    # ttf-parser (unmaintained): via cosmic-text/fontdb (runtime UI) and ab_glyph (winit's Wayland
-    # decorations). Parses fonts the engine and the game ship. Reviewed 2026-10-22 (ADR-1378): 0.25.1 is
-    # the latest release and cosmic-text 0.19 / fontdb 0.23 still use it. Review on each UI group bump.
-    { id = "RUSTSEC-2026-0192", reason = "transitive via cosmic-text and sctk-adwaita; parses only fonts the project ships; reviewed 2026-10-22 (ADR-1378)" },
     # quick-xml 0.31 via tiled 0.16 (desktop Tiled importer only; no newer tiled). Mitigated by the
     # importer's GuardedReader (size and attributes-per-tag limits); tiled never uses NsReader.
     # ADR "Accept quick-xml 0.31 advisories under the Tiled importer". Drop when tiled moves to >= 0.41.
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.31 via tiled (pipeline only); input limits in regia_asset_pipeline::tiled_import bound the quadratic check (ADR)" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.31 via tiled (pipeline only); tiled never uses NsReader (ADR)" },
-    # zvariant, zbus_names, zvariant_derive (informational "unmaintained": merged into zbus 6.0 as modules): via zbus 5 ->
-    # atspi -> accesskit_unix, the Linux screen-reader adapter behind the off-by-default `accesskit` feature. No
-    # accesskit_unix of the accesskit 0.24 line (the core egui 0.36 locks) uses zbus 6. Drop with the GPU/UI group
-    # bump that moves AccessKit (ADR-1998).
-    { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; via accesskit_unix (accesskit feature, off by default); no adapter on zbus 6 for accesskit 0.24 (ADR-1998)" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; via accesskit_unix (accesskit feature, off by default) (ADR-1998)" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; via accesskit_unix (accesskit feature, off by default) (ADR-1998)" },
     # zip 8.6 via openusd 0.8 (desktop USD importer only; openusd pins zip ^8.2, no openusd release on zip 9 yet). All
     # four are in `ZipArchive::extract` / `ZipStreamReader::extract` (unpacking an archive to disk: setuid bits,
     # symlink targets, symlink-size allocation). openusd never extracts: it reads stored `.usdz` entries by index
@@ -105,12 +94,6 @@ skip = [
     # rav1d 1.1 (regia_media `av1`, off by default) pins zerocopy 0.7; the rest of the tree is on 0.8.
     { crate = "zerocopy@0.7.35", reason = "rav1d 1.1 (regia_media av1 feature) uses zerocopy 0.7; the tree is on 0.8 (ADR-1869)" },
     { crate = "zerocopy-derive@0.7.35", reason = "rav1d 1.1 (regia_media av1 feature) uses zerocopy-derive 0.7 (ADR-1869)" },
-    # snow 0.10 (regia_net transport encryption) is on the older RustCrypto line (ADR-1901).
-    { crate = "chacha20@0.9.1", reason = "chacha20poly1305 0.10 via snow 0.10 uses chacha20 0.9; rand 0.10 uses 0.10 (ADR-1901)" },
-    { crate = "cpufeatures@0.2.17", reason = "the RustCrypto crates under snow 0.10 use cpufeatures 0.2 (ADR-1901)" },
-    { crate = "digest@0.10.7", reason = "blake2 0.10 via snow 0.10 uses digest 0.10 (ADR-1901)" },
-    { crate = "block-buffer@0.10.4", reason = "digest 0.10 under snow 0.10 uses block-buffer 0.10 (ADR-1901)" },
-    { crate = "crypto-common@0.1.7", reason = "aead 0.5 and digest 0.10 under snow 0.10 use crypto-common 0.1 (ADR-1901)" },
     # resvg/usvg 0.45 (pipeline-only SVG import, ADR-3350): svgtypes 0.15 pins kurbo 0.11 (the tree
     # has 0.13 via cosmic-text); strict-num 0.1.1 pulls float-cmp 0.9 (the tree has 0.10); tiny-skia's
     # png-format feature (enabled by resvg) pulls png 0.17 (the workspace uses 0.18).

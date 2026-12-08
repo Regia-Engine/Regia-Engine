@@ -1230,10 +1230,12 @@ mod tests {
         want.flight = 1;
         assert_eq!(responder.hello(), &want);
         let (mut server, noise) = responder.reply(0x5EA1).expect("reply");
-        // A forged reply leaves the flight usable.
-        let mut forged = noise;
-        forged[40] ^= 1;
-        assert_eq!(flight.read_reply(&forged), Err(CryptoError::Auth));
+        // Forged replies across every region (`e`, encrypted token, AEAD tag) leave the flight usable.
+        for byte in [0usize, 31, 32, 35, 40, noise.len() - 1] {
+            let mut forged = noise;
+            forged[byte] ^= 1;
+            assert_eq!(flight.read_reply(&forged), Err(CryptoError::Auth), "byte {byte}");
+        }
         flight.read_reply(&noise).expect("message 2 opens");
         let mut client = flight.into_link().expect("link");
         assert_eq!(client.token(), 0x5EA1);

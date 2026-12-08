@@ -10,17 +10,12 @@
 accesskit_consumer | v0.35.0, v0.36.0, v0.38.0 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k). v0.38.0: accesskit_android 0.7 (regia_platform `accesskit` on Android) — the desktop adapters stay on 0.35/0.36 (integ-v048b)
 base64 | v0.13.1, v0.22.1, v0.23.1 | gltf 1.4 caps 0.13 (pipeline); the workspace and tiled use 0.22; pem and rmcp cap 0.23 — unifies when gltf and rmcp move
 bitflags | v1.3.2, v2.13.2 | Retained v0.2.20 baseline: png 0.17/core-graphics require 1.x; bevy_ecs/egui and current platform stacks use 2.x. Unify after those upstream stacks update.
-block-buffer | v0.10.4, v0.12.1 | snow 0.10 pins the RustCrypto 0.10 generation; 0.12 is the 0.11/0.12 generation of blake3/sha1/rand — resolves when snow moves (ADR-2052 (3))
 calloop | v0.13.0, v0.14.5 | winit 0.30.13 pins calloop 0.13; cosmic-text and smithay-clipboard use 0.14 — coupled to the winit move (docs/03 § 2)
 calloop-wayland-source | v0.3.0, v0.4.1 | follows the calloop split: smithay-client-toolkit 0.19 (winit) vs 0.20 (smithay-clipboard) — with the winit move
-chacha20 | v0.10.2, v0.9.1 | snow 0.10 on the RustCrypto 0.10 generation; rand uses 0.10 — when snow moves (ADR-2052 (3))
 codespan-reporting | v0.12.0, v0.13.1 | naga_oil 0.23 pins 0.12; naga 30 uses 0.13 — with naga_oil (GPU/UI group, docs/03 § 2)
-cpufeatures | v0.2.17, v0.3.1 | snow's RustCrypto 0.10 generation vs the 0.11/0.12 generation — when snow moves (ADR-2052 (3))
-crypto-common | v0.1.7, v0.2.2 | snow's RustCrypto 0.10 generation vs the 0.11/0.12 generation — when snow moves (ADR-2052 (3))
 darling | v0.21.3, v0.24.1 | enumset_derive caps 0.21; rmcp-macros caps 0.24 — with upstream releases
 darling_core | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24
 darling_macro | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24
-digest | v0.10.7, v0.11.3 | snow's RustCrypto 0.10 generation vs the 0.11/0.12 generation — when snow moves (ADR-2052 (3))
 downcast-rs | v1.2.1, v2.0.2 | bevy_reflect and parry3d cap 1.x; wayland-backend uses 2.x — with upstream releases
 float-cmp | v0.10.0, v0.9.0 | Retained v0.2.20 baseline: strict-num 0.1.1 uses 0.9; meshopt 0.6.2 uses 0.10. Wait for a compatible strict-num update.
 font-types | v0.11.3, v0.12.6 | epaint/egui font stack 0.11 vs cosmic-text 0.12 — resolves with the GPU/UI group bump (docs/03 § 2)

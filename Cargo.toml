@@ -5,7 +5,7 @@ members = ["crates/*", "xtask", "samples/*", "samples/*/android"]
 exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs"]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 rust-version = "1.98"
 license = "MPL-2.0"
@@ -106,7 +106,7 @@ num-traits = "0.2.19"
 lyon = "1.0.19"
 uuid = { version = "1.27", features = ["v4", "serde"] }
 blake3 = "1.8"
-snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 semver = "1.0"   # extension manifests: version ranges (specs/57, ADR-1669)
 smallvec = { version = "1.16", features = ["serde", "union", "const_generics"] }
 parking_lot = "0.12"
@@ -130,9 +130,9 @@ log = "0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 ron = { version = "0.12", features = ["integer128"] }
 postcard = { version = "1.1", features = ["use-std"] }
-# ADR-8194: sim-data parsing is a bit contract; update both DO27 workspaces and rerun token pins.
+# ADR-8194 (amended by ADR-13973): sim-data parsing is a bit contract; update both DO27 workspaces and rerun token pins.
 # alloc/raw_value already unify in integrated builds; isolated sim crates must use the same set.
-serde_json = { version = "=1.0.151", features = ["alloc", "float_roundtrip", "raw_value"] }
+serde_json = { version = "=1.0.157", features = ["alloc", "float_roundtrip", "raw_value"] }
 # JSON Schema `pattern` for the configurator contracts (ADR-2480); already locked through naga_oil.
 regex = "1.13"
 toml = "1"

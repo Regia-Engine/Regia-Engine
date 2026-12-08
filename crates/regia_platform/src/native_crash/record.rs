@@ -1176,6 +1176,116 @@ mod tests {
     }
 
     #[test]
+    fn stack_lines_resolves_split_segment_elf_vaddr_across_page_gap() {
+        // Synthetic ELF64 with a one-page virtual gap between `LOAD R [0, 0xefffd0)` and
+        // `LOAD R E` at `vaddr 0xf01000 / offset 0xf00000`: `/proc/self/maps` supplies a file
+        // offset (`0xf03980`), while `stack_lines` must report `vaddr 0xf04980`.
+        let mut elf = vec![0u8; 0x40 + 2 * 56];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        for (i, (off, vaddr, size)) in [
+            (0u64, 0u64, 0x00ef_ffd0u64),
+            (0x00f0_0000, 0x00f0_1000, 0x0020_0000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x40 + i * 56;
+            elf[at] = 1;
+            elf[at + 8..at + 16].copy_from_slice(&off.to_le_bytes());
+            elf[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            elf[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        let dir = regia_test_utils::unique_temp_dir("record-split-elf");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("libsplit.so");
+        regia_test_utils::write_atomic(&path, &elf).expect("write elf");
+
+        let mut r = sample();
+        r.pc = 0x55a1_00f0_4980;
+        r.lr = 0;
+        r.frame_count = 0;
+        let maps = format!(
+            "55a100f01000-55a101101000 r-xp 00f00000 fd:01 12 {}\n",
+            path.display()
+        );
+        let lines = stack_lines(&r, &maps);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("+0xf03980 (vaddr 0xf04980)"),
+            "expected file offset +0xf03980 and vaddr 0xf04980: {}",
+            lines[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_lines_resolves_non_page_aligned_lld_layout_with_lr_and_frames() {
+        // Synthetic 4-segment ELF64 matching the non-page-aligned `lld` layout where `LOAD R E`
+        // shares a file page with `LOAD R` (`p_offset = 0xefffd0`, `p_vaddr = 0xf00fd0`) so
+        // `/proc/self/maps` rounds the mapping start down (`start = base + 0xf00000`,
+        // `offset = 0xeff000`). Exercises a frame in the first partial page of `LOAD R E` plus
+        // non-zero `lr` and a walked frame.
+        let segments = [
+            // (p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
+            (4u32, 0u64, 0u64, 0x00ef_ffd0u64, 0x00ef_ffd0u64),
+            (5u32, 0x00ef_ffd0, 0x00f0_0fd0, 0x0020_0000, 0x0020_0000),
+            (6u32, 0x010f_ffd0, 0x0110_1fd0, 0x0001_0000, 0x0001_0000),
+            (6u32, 0x0110_ffd0, 0x0111_2fd0, 0x0000_8000, 0x0002_0000),
+        ];
+        let mut elf = vec![0u8; 0x40 + segments.len() * 56];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&(segments.len() as u16).to_le_bytes());
+        for (i, (flags, off, vaddr, filesz, memsz)) in segments.into_iter().enumerate() {
+            let at = 0x40 + i * 56;
+            elf[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+            elf[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            elf[at + 8..at + 16].copy_from_slice(&off.to_le_bytes());
+            elf[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            elf[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+            elf[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+        }
+        let dir = regia_test_utils::unique_temp_dir("record-split-elf-unaligned");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("libunaligned.so");
+        regia_test_utils::write_atomic(&path, &elf).expect("write elf");
+
+        let mut r = sample();
+        // `pc` lies in the first partial page of `LOAD R E` (`vaddr 0xf00fe0`, `file_off 0xefffe0`).
+        r.pc = 0x55a1_00f0_0fe0;
+        r.lr = 0x55a1_00f0_4980;
+        r.frames[0] = 0x55a1_00f1_2340;
+        r.frame_count = 1;
+        let maps = format!(
+            "55a100000000-55a100f00000 r--p 00000000 fd:01 12 {p}\n\
+             55a100f00000-55a101101000 r-xp 00eff000 fd:01 12 {p}\n",
+            p = path.display()
+        );
+        let lines = stack_lines(&r, &maps);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("+0xefffe0 (vaddr 0xf00fe0)"),
+            "expected first-partial-page pc +0xefffe0 (vaddr 0xf00fe0): {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("+0xf03980 (vaddr 0xf04980)"),
+            "expected lr +0xf03980 (vaddr 0xf04980): {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("+0xf11340 (vaddr 0xf12340)"),
+            "expected frame #00 +0xf11340 (vaddr 0xf12340): {}",
+            lines[2]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_abort_right_after_a_panic_is_recognized() {
         let mut r = sample();
         r.signal = 6;

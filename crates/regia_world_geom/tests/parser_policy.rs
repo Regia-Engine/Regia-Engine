@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const VERSION: &str = "1.0.151";
+const VERSION: &str = "1.0.157";
 const FEATURES: &str = "alloc,default,float_roundtrip,raw_value,std";
 
 fn root() -> PathBuf {

@@ -137,12 +137,12 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aead"
-version = "0.5.2"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
- "crypto-common 0.1.7",
- "generic-array",
+ "crypto-common",
+ "inout",
 ]
 
 [[package]]
@@ -282,7 +282,7 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "anim_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "regia_agent",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "arena"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "regia",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "arena_android"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "arena",
  "regia",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "audio_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_asset",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "bike_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_physics",
 ]
@@ -1183,11 +1183,11 @@ dependencies = [
 
 [[package]]
 name = "blake2"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
- "digest 0.10.7",
+ "digest",
 ]
 
 [[package]]
@@ -1200,16 +1200,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures 0.3.1",
-]
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -1254,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "boot_probe"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "postcard",
  "regia",
@@ -1453,37 +1444,26 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chacha20"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
-dependencies = [
- "cfg-if",
- "cipher",
- "cpufeatures 0.2.17",
-]
-
-[[package]]
-name = "chacha20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cipher",
+ "cpufeatures",
  "rand_core 0.10.1",
 ]
 
 [[package]]
 name = "chacha20poly1305"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead",
- "chacha20 0.9.1",
+ "chacha20",
  "cipher",
  "poly1305",
- "zeroize",
 ]
 
 [[package]]
@@ -1527,13 +1507,13 @@ dependencies = [
 
 [[package]]
 name = "cipher"
-version = "0.4.4"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
- "crypto-common 0.1.7",
+ "block-buffer",
+ "crypto-common",
  "inout",
- "zeroize",
 ]
 
 [[package]]
@@ -1601,6 +1581,12 @@ checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
 dependencies = [
  "error-code",
 ]
+
+[[package]]
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cobs"
@@ -1820,15 +1806,6 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
@@ -1955,7 +1932,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crowd_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_animation",
  "regia_asset",
@@ -1968,16 +1945,6 @@ name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
-
-[[package]]
-name = "crypto-common"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
-dependencies = [
- "generic-array",
- "typenum",
-]
 
 [[package]]
 name = "crypto-common"
@@ -2011,6 +1978,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctutils"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+dependencies = [
+ "cmov",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2018,12 +1994,12 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures",
  "curve25519-dalek-derive",
  "fiat-crypto",
  "rustc_version",
@@ -2148,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "dedicated_server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_scene",
@@ -2199,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "destruction_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "regia",
@@ -2216,24 +2192,14 @@ dependencies = [
 
 [[package]]
 name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
- "subtle",
-]
-
-[[package]]
-name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer",
  "const-oid",
- "crypto-common 0.2.2",
+ "crypto-common",
+ "ctutils",
 ]
 
 [[package]]
@@ -2708,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "ext_fixture"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_app",
  "regia_dylib",
@@ -2758,9 +2724,9 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
@@ -2787,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "flight_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_agent",
@@ -3069,16 +3035,6 @@ dependencies = [
  "rustversion",
  "windows-link",
  "windows-result",
-]
-
-[[package]]
-name = "generic-array"
-version = "0.14.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
-dependencies = [
- "typenum",
- "version_check",
 ]
 
 [[package]]
@@ -3461,7 +3417,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello_window"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "tracing",
@@ -3470,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "hello_window_android"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "hello_window",
  "regia",
@@ -3490,7 +3446,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hot_fixture"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_app",
  "regia_dylib",
@@ -3517,7 +3473,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hud_draw2d"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_app",
@@ -3847,16 +3803,16 @@ dependencies = [
 
 [[package]]
 name = "inout"
-version = "0.1.4"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
- "generic-array",
+ "hybrid-array",
 ]
 
 [[package]]
 name = "input_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_app",
  "regia_core",
@@ -4232,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "lightmap_device"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_core",
@@ -4244,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "lightmap_device_android"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "lightmap_device",
  "regia",
@@ -4291,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "lockstep_toy"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_test_utils",
@@ -4339,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "lookdev"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "libc",
@@ -4761,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "mm_locomotion"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_agent",
  "regia_animation",
@@ -4895,7 +4851,7 @@ dependencies = [
 
 [[package]]
 name = "nav_world_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_agent",
@@ -4942,7 +4898,7 @@ dependencies = [
 
 [[package]]
 name = "net_game"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "crossbeam-channel",
  "png 0.18.1",
@@ -5597,12 +5553,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
-name = "opaque-debug"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
-
-[[package]]
 name = "openusd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5877,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "physics_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_agent",
@@ -5921,9 +5871,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -6024,12 +5974,11 @@ checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "poly1305"
-version = "0.8.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
- "cpufeatures 0.2.17",
- "opaque-debug",
+ "cpufeatures",
  "universal-hash",
 ]
 
@@ -6210,7 +6159,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_biomes"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "procgen_common",
  "regia_agent",
@@ -6225,7 +6174,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_common"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_agent",
@@ -6240,7 +6189,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_open_world"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "procgen_common",
  "regia_app",
@@ -6255,7 +6204,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_roads"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "procgen_common",
  "regia_app",
@@ -6269,7 +6218,7 @@ dependencies = [
 
 [[package]]
 name = "product_viewer"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "egui",
@@ -6298,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "product_viewer_android"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "product_viewer",
 ]
@@ -6494,7 +6443,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
 dependencies = [
- "chacha20 0.10.2",
+ "chacha20",
  "getrandom 0.4.3",
  "rand_core 0.10.1",
 ]
@@ -6843,7 +6792,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "regia"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "crossbeam-channel",
  "regia_2d",
@@ -6883,7 +6832,7 @@ dependencies = [
 
 [[package]]
 name = "regia_2d"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "png 0.18.1",
@@ -6904,7 +6853,7 @@ dependencies = [
 
 [[package]]
 name = "regia_agent"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "cosmic-text",
@@ -6972,7 +6921,7 @@ dependencies = [
 
 [[package]]
 name = "regia_ai"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_app",
  "regia_asset",
@@ -6995,7 +6944,7 @@ dependencies = [
 
 [[package]]
 name = "regia_animation"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "postcard",
  "regia_app",
@@ -7012,7 +6961,7 @@ dependencies = [
 
 [[package]]
 name = "regia_app"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "criterion",
  "regia_core",
@@ -7023,7 +6972,7 @@ dependencies = [
 
 [[package]]
 name = "regia_asset"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "ktx2",
@@ -7053,7 +7002,7 @@ dependencies = [
 
 [[package]]
 name = "regia_asset_pipeline"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7124,7 +7073,7 @@ dependencies = [
 
 [[package]]
 name = "regia_audio"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "audio_thread_priority",
  "block2 0.6.2",
@@ -7153,7 +7102,7 @@ dependencies = [
 
 [[package]]
 name = "regia_cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7217,7 +7166,7 @@ dependencies = [
 
 [[package]]
 name = "regia_configurator"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "regex",
@@ -7227,7 +7176,7 @@ dependencies = [
 
 [[package]]
 name = "regia_core"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "android_logger",
  "bevy_tasks",
@@ -7252,7 +7201,7 @@ dependencies = [
 
 [[package]]
 name = "regia_crash"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "rcgen",
  "regia_app",
@@ -7270,7 +7219,7 @@ dependencies = [
 
 [[package]]
 name = "regia_detsim"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "libc",
@@ -7285,7 +7234,7 @@ dependencies = [
 
 [[package]]
 name = "regia_dlss"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "ash",
  "bindgen",
@@ -7299,14 +7248,14 @@ dependencies = [
 
 [[package]]
 name = "regia_dylib"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
 ]
 
 [[package]]
 name = "regia_ecs"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bevy_ecs",
  "bevy_reflect",
@@ -7322,7 +7271,7 @@ dependencies = [
 
 [[package]]
 name = "regia_editor"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -7394,7 +7343,7 @@ dependencies = [
 
 [[package]]
 name = "regia_fluid"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -7411,7 +7360,7 @@ dependencies = [
 
 [[package]]
 name = "regia_framework"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "criterion",
@@ -7455,7 +7404,7 @@ dependencies = [
 
 [[package]]
 name = "regia_gen"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "regia_asset",
@@ -7468,7 +7417,7 @@ dependencies = [
 
 [[package]]
 name = "regia_input"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "gilrs",
  "objc2 0.6.4",
@@ -7488,7 +7437,7 @@ dependencies = [
 
 [[package]]
 name = "regia_looks"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -7503,7 +7452,7 @@ dependencies = [
 
 [[package]]
 name = "regia_macros"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7512,7 +7461,7 @@ dependencies = [
 
 [[package]]
 name = "regia_matgraph"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "naga",
  "png 0.18.1",
@@ -7533,7 +7482,7 @@ dependencies = [
 
 [[package]]
 name = "regia_media"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "crossbeam-channel",
  "lewton",
@@ -7559,7 +7508,7 @@ dependencies = [
 
 [[package]]
 name = "regia_nav"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_app",
  "regia_core",
@@ -7577,7 +7526,7 @@ dependencies = [
 
 [[package]]
 name = "regia_nav_det"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_detsim",
  "regia_world_geom",
@@ -7589,7 +7538,7 @@ dependencies = [
 
 [[package]]
 name = "regia_net"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "criterion",
@@ -7622,7 +7571,7 @@ dependencies = [
 
 [[package]]
 name = "regia_net_soak"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "regia_core",
@@ -7637,7 +7586,7 @@ dependencies = [
 
 [[package]]
 name = "regia_physics"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "rapier2d",
@@ -7658,7 +7607,7 @@ dependencies = [
 
 [[package]]
 name = "regia_pick"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_asset",
  "regia_core",
@@ -7671,7 +7620,7 @@ dependencies = [
 
 [[package]]
 name = "regia_platform"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -7698,7 +7647,7 @@ dependencies = [
 
 [[package]]
 name = "regia_procgen"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bevy_tasks",
  "blake3",
@@ -7724,7 +7673,7 @@ dependencies = [
 
 [[package]]
 name = "regia_pt"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "naga",
@@ -7750,7 +7699,7 @@ dependencies = [
 
 [[package]]
 name = "regia_quick"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -7772,7 +7721,7 @@ dependencies = [
 
 [[package]]
 name = "regia_release_chunks"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "regia_core",
@@ -7787,7 +7736,7 @@ dependencies = [
 
 [[package]]
 name = "regia_render"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "ash",
  "bevy_mikktspace",
@@ -7831,7 +7780,7 @@ dependencies = [
 
 [[package]]
 name = "regia_rules"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "postcard",
  "regia_detsim",
@@ -7843,7 +7792,7 @@ dependencies = [
 
 [[package]]
 name = "regia_scene"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "postcard",
@@ -7863,7 +7812,7 @@ dependencies = [
 
 [[package]]
 name = "regia_script_lua"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "mlua",
@@ -7886,7 +7835,7 @@ dependencies = [
 
 [[package]]
 name = "regia_steam"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia_agent",
  "regia_app",
@@ -7911,7 +7860,7 @@ dependencies = [
 
 [[package]]
 name = "regia_telemetry"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "lz4_flex",
  "regia_app",
@@ -7931,7 +7880,7 @@ dependencies = [
 
 [[package]]
 name = "regia_templates"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "toml",
@@ -7939,7 +7888,7 @@ dependencies = [
 
 [[package]]
 name = "regia_terrain"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -7969,7 +7918,7 @@ dependencies = [
 
 [[package]]
 name = "regia_test_utils"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "glam 0.33.12",
@@ -7999,7 +7948,7 @@ dependencies = [
 
 [[package]]
 name = "regia_ui"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "accesskit",
  "accesskit_consumer 0.36.0",
@@ -8035,7 +7984,7 @@ dependencies = [
 
 [[package]]
 name = "regia_vfx"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "png 0.18.1",
@@ -8057,7 +8006,7 @@ dependencies = [
 
 [[package]]
 name = "regia_viewer"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -8070,7 +8019,7 @@ dependencies = [
 
 [[package]]
 name = "regia_viewer_pack"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "flate2",
@@ -8086,7 +8035,7 @@ dependencies = [
 
 [[package]]
 name = "regia_viewer_view"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "serde",
@@ -8095,7 +8044,7 @@ dependencies = [
 
 [[package]]
 name = "regia_web"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "js-sys",
@@ -8115,7 +8064,7 @@ dependencies = [
 
 [[package]]
 name = "regia_world"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -8137,7 +8086,7 @@ dependencies = [
 
 [[package]]
 name = "regia_world_geom"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "libm",
@@ -8153,7 +8102,7 @@ dependencies = [
 
 [[package]]
 name = "regia_xess"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "ash",
  "bindgen",
@@ -8166,7 +8115,7 @@ dependencies = [
 
 [[package]]
 name = "regia_xr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytemuck",
  "openxr",
@@ -8185,7 +8134,7 @@ dependencies = [
 
 [[package]]
 name = "render_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "image",
@@ -8643,9 +8592,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -8681,8 +8630,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -8692,8 +8641,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -8713,7 +8662,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "showcase"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "image",
  "png 0.18.1",
@@ -8764,7 +8713,7 @@ dependencies = [
 
 [[package]]
 name = "sim_bridge"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "regia_agent",
@@ -8786,7 +8735,7 @@ dependencies = [
 
 [[package]]
 name = "sim_bridge_android"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "sim_bridge",
@@ -8873,7 +8822,7 @@ dependencies = [
 
 [[package]]
 name = "sky_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "regia_render",
@@ -9014,14 +8963,14 @@ checksum = "4aaa7368fcf4852a4c2dd92df0cace6a71f2091ca0a23391ce7f3a31833f1523"
 
 [[package]]
 name = "snow"
-version = "0.10.0"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82"
+checksum = "9cdc2f454d9ede9afabf52b058a4b871c856df58efb1ffa8ea1e67e32c40c42f"
 dependencies = [
  "blake2",
  "chacha20poly1305",
  "curve25519-dalek",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "rustc_version",
  "subtle",
 ]
@@ -9108,7 +9057,7 @@ checksum = "ae139f051204a4af015d4f0ed3a1f7a51020d03a44c7cf249168c543d88131e9"
 
 [[package]]
 name = "stream_world"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "image",
  "regia",
@@ -9411,7 +9360,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.52.0",
@@ -9428,7 +9377,7 @@ dependencies = [
 
 [[package]]
 name = "terrain_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "regia_asset",
@@ -9450,7 +9399,7 @@ dependencies = [
 
 [[package]]
 name = "third_person"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "gltf",
  "png 0.18.1",
@@ -9972,7 +9921,7 @@ dependencies = [
 
 [[package]]
 name = "ui_gallery"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -10056,12 +10005,12 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "universal-hash"
-version = "0.5.1"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
- "crypto-common 0.1.7",
- "subtle",
+ "crypto-common",
+ "ctutils",
 ]
 
 [[package]]
@@ -10206,7 +10155,7 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "vehicle_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "png 0.18.1",
  "regia",
@@ -10256,7 +10205,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfx_lab"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "glam 0.33.12",
  "png 0.18.1",
@@ -10276,7 +10225,7 @@ dependencies = [
 
 [[package]]
 name = "vfx_lab_android"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "regia",
  "vfx_lab",
@@ -11328,7 +11277,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "bevy_ecs",

@@ -597,19 +597,91 @@ mod tests {
         let identity = ServerIdentity::generate().expect("random");
         let mut hs = ClientHandshake::start(&[1; 32], Some(identity.public())).expect("start");
         let (mut server, reply) = accept_handshake(&identity, &[1; 32], hs.message(), TOKEN).expect("accept");
-        let mut forged = reply;
-        forged[70] ^= 1;
-        assert_eq!(hs.read_reply(&forged).map(|_| ()), Err(CryptoError::Auth));
+        // Tamper every region of the Noise_NX reply: ephemeral key `e` (0..32), encrypted static
+        // key `s` (32..80), encrypted token payload (80..84), and AEAD tag (84..100).
+        for byte in [0usize, 31, 32, 70, 80, 83, 84, reply.len() - 1] {
+            let mut forged = reply;
+            forged[byte] ^= 1;
+            assert_eq!(
+                hs.read_reply(&forged).map(|_| ()),
+                Err(CryptoError::Auth),
+                "tampered byte {byte}"
+            );
+        }
+        for len in [0usize, 3, 32, 80, reply.len() - 1] {
+            assert_eq!(
+                hs.read_reply(&reply[..len]).map(|_| ()),
+                Err(CryptoError::Auth),
+                "truncated to {len} bytes"
+            );
+        }
+        let mut oversized = reply.to_vec();
+        oversized.push(0);
         assert_eq!(
-            hs.read_reply(&[0; 3]).map(|_| ()),
+            hs.read_reply(&oversized).map(|_| ()),
             Err(CryptoError::Auth),
-            "short"
+            "oversized"
         );
         hs.read_reply(&reply).expect("the genuine reply still works");
         let mut client = hs.into_link().expect("link");
         assert_eq!(client.token(), TOKEN, "the token comes out of the reply");
+        assert_eq!(client.handshake_hash(), server.handshake_hash());
+        assert_eq!(client.resume_psk(), server.resume_psk());
         let up = client.seal(SealedKind::Join, b"j").expect("seal");
         assert_eq!(open(&mut server, &up), Ok((SealedKind::Join, b"j".to_vec())));
+        let down = server.seal(SealedKind::Accept, b"a").expect("seal");
+        assert_eq!(open(&mut client, &down), Ok((SealedKind::Accept, b"a".to_vec())));
+    }
+
+    /// RUSTSEC-2026-0626 regression: when `HandshakeState::read_message` fails after decrypting a
+    /// field and running `mix_key`, rollback must restore the `CipherState` (key and nonce) as
+    /// well as `SymmetricState`, so the genuine message still decrypts under the prior cipher key.
+    #[test]
+    fn handshake_error_rollback_restores_cipher_state() {
+        let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().expect("params");
+        let client_id = ServerIdentity::generate().expect("client key");
+        let server_id = ServerIdentity::generate().expect("server key");
+        let mut initiator = Builder::new(params.clone())
+            .local_private_key(client_id.private_bytes())
+            .and_then(Builder::build_initiator)
+            .expect("initiator");
+        let mut responder = Builder::new(params)
+            .local_private_key(server_id.private_bytes())
+            .and_then(Builder::build_responder)
+            .expect("responder");
+
+        let mut buf = [0u8; 256];
+        let mut payload = [0u8; 256];
+
+        // Message 1: -> e
+        let n1 = initiator.write_message(&[], &mut buf).expect("m1");
+        responder.read_message(&buf[..n1], &mut payload).expect("read m1");
+
+        // Message 2: <- e, ee, s, es (leaves CipherState keyed at nonce 1 on both sides).
+        let n2 = responder.write_message(&[], &mut buf).expect("m2");
+        initiator.read_message(&buf[..n2], &mut payload).expect("read m2");
+
+        // Message 3: -> s, se + encrypted payload.
+        let n3 = initiator.write_message(b"ok", &mut buf).expect("m3");
+        let genuine_m3 = buf[..n3].to_vec();
+
+        // Flip the final byte (payload AEAD tag): responder decrypts `s` (advancing nonce 1 -> 2),
+        // runs `se` (overwriting CipherState with a new key at nonce 0), then fails payload AEAD.
+        let mut tampered_m3 = genuine_m3.clone();
+        let last = tampered_m3.len() - 1;
+        tampered_m3[last] ^= 0x01;
+        assert!(
+            responder.read_message(&tampered_m3, &mut payload).is_err(),
+            "tampered message 3 must fail"
+        );
+
+        // Without CipherState rollback, decrypting `s` in the genuine message 3 fails because
+        // CipherState still holds the post-`se` key instead of the post-m2 key at nonce 1.
+        let n = responder
+            .read_message(&genuine_m3, &mut payload)
+            .expect("genuine message 3 must still decrypt after failed read rollback");
+        assert_eq!(&payload[..n], b"ok");
+        assert_eq!(initiator.get_handshake_hash(), responder.get_handshake_hash());
     }
 
     // ---- Rekeying (ADR-2416) ----------------------------------------------------------------

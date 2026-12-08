@@ -106,15 +106,22 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Pick the two newest tags
+        id: tags
         run: |
           set -euo pipefail
           tags="$(git tag --list 'v0.*' --sort=-v:refname | head -n 2)"
           to="$(echo "$tags" | sed -n 1p)"
           from="$(echo "$tags" | sed -n 2p)"
-          test -n "$from" && test -n "$to" || { echo "fewer than two v0.* tags"; exit 1; }
+          if [ -z "$from" ] || [ -z "$to" ]; then
+            echo "::notice::fewer than two v0.* tags; skipping two-tag-upgrade"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "TWO_TAG_FROM=$from" >> "$GITHUB_ENV"
           echo "TWO_TAG_TO=$to" >> "$GITHUB_ENV"
-      - run: cargo xtask two-tag-upgrade --from "$TWO_TAG_FROM" --to "$TWO_TAG_TO" --templates all
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - if: steps.tags.outputs.ready == 'true'
+        run: cargo xtask two-tag-upgrade --from "$TWO_TAG_FROM" --to "$TWO_TAG_TO" --templates all
 
   fuzz:
     # Coverage-guided fuzzing of the fuzz registry (docs/ci/nightly-jobs.toml `fuzz`, ADR-2723, book/agents/fuzzing.md). Not a

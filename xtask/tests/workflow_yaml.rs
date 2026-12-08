@@ -284,6 +284,10 @@ fn the_nightly_two_tag_job_is_defined() {
         shape.jobs.iter().any(|(id, _, _)| id == "two-tag-upgrade"),
         "nightly.yml has no `two-tag-upgrade` job"
     );
+    assert!(
+        text.contains("skipping two-tag-upgrade") && text.contains("steps.tags.outputs.ready == 'true'"),
+        "nightly.yml `two-tag-upgrade` must skip cleanly with a notice when fewer than two v0.* tags exist"
+    );
 }
 
 const GOOD: &str = "name: x\non:\n  push:\n    branches: [main]\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n      - name: s\n        run: |\n          echo: not a key\n          echo \"a: b\"\n  b:\n    needs: [a]\n    runs-on: ubuntu-24.04\n    steps:\n      - run: \"cargo xtask x\"\n";

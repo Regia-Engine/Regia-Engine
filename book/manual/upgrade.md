@@ -2,6 +2,9 @@
 
 <!-- index: regia upgrade-project -->
 
+v0.8.3 keeps the 0.8 release line and changes no content format: no project changes are needed. It updates `serde_json` from `=1.0.151` to `=1.0.157` for `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` (downstream workspaces sharing the ADR-8194 pin align to `=1.0.157` with `alloc`, `float_roundtrip`, and `raw_value`). See
+[v0.8.3](../../docs/releases/v0.8.3.md#upgrade).
+
 v0.8.2 keeps the 0.8 release line and changes no content format: no project changes are needed. See
 [v0.8.2](../../docs/releases/v0.8.2.md#upgrade).
 

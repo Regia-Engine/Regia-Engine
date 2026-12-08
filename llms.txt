@@ -434,7 +434,7 @@ Paths are relative to the repository root. If you were asked to set Regia up, re
 - [Troubleshooting](book/manual/troubleshooting.md): Checks for a setup that does not reach a running game or a connected agent.
 - [FAQ](book/manual/faq.md): Short answers.
 - [Known issues and limits](book/manual/known-issues.md): Limits that are true of this version.
-- [Upgrade notes](book/manual/upgrade.md): v0.8.2 keeps the 0.8 release line and changes no content format: no project changes are needed.
+- [Upgrade notes](book/manual/upgrade.md): v0.8.3 keeps the 0.8 release line and changes no content format: no project changes are needed.
 - [Printing the manual](book/manual/print.md): The printable copy is the single HTML file the manual generator already writes: `docs/manual/manual.html`, next to this book in an engine checkout.
 - [Import a model](book/how-to/create/import-a-model.md): Put a mesh the game can load into `assets/`, cook it, and confirm the cooked mesh exists.
 - [Cook a project](book/how-to/create/cook-a-project.md): Turn the files under `assets/` into the cooked cache and the `.fpak` archives a packaged game loads.
